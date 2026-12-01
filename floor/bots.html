@@ -48,6 +48,9 @@ h2 { margin: 0; font-family: var(--body); font-size: 12px; letter-spacing: 1.4px
 .machines { display: flex; flex-wrap: wrap; gap: 8px; }
 .machine { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; padding: 6px 14px; border-radius: 99px; background: var(--bg2); border: 1px solid var(--line); font-size: 13px; }
 .machine b { font-family: var(--mono); font-weight: 500; font-size: 12.5px; }
+.ubar { display: inline-block; width: 52px; height: 6px; border-radius: 3px; background: var(--line); overflow: hidden; vertical-align: middle; }
+.ubar i { display: block; height: 100%; border-radius: 3px; }
+.uwin { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; color: var(--muted); }
 .dcard { display: flex; flex-direction: column; gap: 4px; margin: 6px 0; padding: 8px 10px; border-left: 3px solid var(--wax); background: rgba(255,255,255,.03); border-radius: 6px; font-size: 14px; }
 .dcard p { margin: 0; } .dcard ol { margin: 2px 0 2px 18px; padding: 0; } .dcard li { margin: 2px 0; }
 .dcard .answers { display: flex; flex-wrap: wrap; gap: 4px 10px; margin-top: 2px; } .dcard .ans { font-size: .9em; opacity: .85; }
@@ -193,6 +196,7 @@ h2 { margin: 0; font-family: var(--body); font-size: 12px; letter-spacing: 1.4px
     </div>
   </header>
   <div class="machines" id="machines"></div>
+  <div class="machines" id="accounts" aria-label="Model accounts: how much of each one's usage limits is used"></div>
   <section aria-label="Needs you" style="display:flex;flex-direction:column;gap:10px">
     <div style="display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 14px">
       <h2 style="color:var(--wax)">Needs you</h2>
@@ -341,6 +345,8 @@ function render() {
   $("head").textContent = "@" + d.head;
   $("clock").textContent = new Date(d.now * 1000).toLocaleString([], {weekday: "short", hour: "2-digit", minute: "2-digit", hour12: false});
   $("machines").innerHTML = d.machines.map(m => `<span class="machine"><span class="dot small" style="color:${m.ok === false ? "var(--bad)" : m.ok ? "var(--ok)" : "var(--faint)"}"></span><b>${esc(m.name)}</b><span style="color:var(--muted)">${esc(m.status)}</span><span style="color:var(--faint)">${esc(m.runs.join(", "))}</span></span>`).join("");
+  const warnAt = d.warn_at || 90, tone = l => l === "bad" ? "var(--bad)" : l === "warn" ? "var(--wax)" : "var(--ok)";
+  $("accounts").innerHTML = (d.accounts || []).map(a => `<span class="machine" title="${esc((a.used_by.length ? "used by " + a.used_by.join(", ") + "\n" : "") + a.windows.map(w => `${w.name}: ${w.used}% used, resets ${w.resets}`).join("\n"))}"><span class="dot small" style="color:${a.stale && a.level === "ok" ? "var(--faint)" : tone(a.level)}"></span><b>${esc(a.name)}</b>${a.windows.map(w => `<span class="uwin"><span class="ubar"><i style="width:${Math.min(100, w.used)}%;background:${w.full ? "var(--bad)" : w.used >= warnAt ? "var(--wax)" : "var(--ok)"}"></i></span>${esc(w.name)} ${w.used}%</span>`).join("")}${a.over ? `<span style="color:var(--bad)">extra usage</span>` : ""}${a.error ? `<span style="color:var(--bad)">login refused</span>` : ""}${a.stale ? `<span style="color:var(--faint)">${esc(a.summary.split(" · ").pop())}</span>` : ""}</span>`).join("");
   $("needs").innerHTML = d.needs.length ? needGroups(d.needs) : `<span class="calm">Nothing. The hive is working.</span>`;
   if (!SEL || !d.bots.some(b => b.id === SEL)) SEL = (d.bots.find(b => b.now.active) || d.bots[0] || {}).id;
   $("roster").innerHTML = d.bots.map(card).join("");

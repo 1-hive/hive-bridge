@@ -296,6 +296,75 @@ def watch_problem(actor: str, body: dict, t: float) -> str | None:
             + "\nThe Floor shows it until it's fixed; this alert won't repeat.")
 
 
+# --- model accounts near or past their limits reach the operators, once per window ------------------------------
+
+USAGE_TOLD_FILE = FLOOR_DIR / "usage-told.json"
+
+
+def watch_accounts(view: list[dict], now: float, told: dict) -> list[str]:
+    """The messages for the operators about these accounts, each condition once: a window at the warning level once
+    per window (its reset time), extra usage once per limit window, a refused login once until it reads fine again.
+    An old reading tells nobody. `told` (key -> when) is updated; returns one message per account with news."""
+    msgs = []
+    for a in view:
+        users = ", ".join(a["used_by"]) or "its agents"
+        news = []
+        if a["error"]:
+            if f"{a['id']}:refused" not in told:
+                told[f"{a['id']}:refused"] = now
+                news.append(f"⛔ {a['name']}'s login is refused: {a['error'][:200]}. Its agents ({users}) fall back to "
+                            f"another account or model, or stop. " + (a["fix"] or "It needs a new token for that account."))
+        elif not a["stale"]:
+            told.pop(f"{a['id']}:refused", None)
+        if a["stale"]:
+            msgs += ["\n".join(news)] if news else []
+            continue
+        for w in a["windows"]:
+            k = f"{a['id']}:{w['key']}:{round((w['resets_at'] or 0) / 3600)}"
+            if w["used"] >= fb.USAGE_WARN and k not in told:
+                told[k] = now
+                news.append(f"⚠️ {a['name']} has used {w['used']}% of its {w['name']} limit (resets {w['resets']}). "
+                            f"It runs {users}.")
+        if a["over"]:
+            soon = min((w for w in a["windows"] if w["full"]), key=lambda w: w["resets_at"] or 0, default=None)
+            k = f"{a['id']}:extra:{round(((soon or {}).get('resets_at') or 0) / 3600)}"
+            if k not in told:
+                told[k] = now
+                news.append(f"💸 {a['name']} is past its {(soon or {}).get('name', 'usage')} limit and its calls are "
+                            f"charged as extra usage" + (f" until {soon['resets']}" if soon else "") + ".")
+        if news:
+            if any(x.startswith(("⚠️", "💸")) for x in news):
+                news.append("At 100% calls are refused, or charged as extra usage where the account allows it. To spread "
+                            "the load, move agents to another account. The Floor shows it; this won't repeat for this "
+                            "window.")
+            msgs.append("\n".join(news))
+    for k in [k for k, t in told.items() if now - t > 8 * 86400 and not k.endswith(":refused")]:
+        told.pop(k)
+    return msgs
+
+
+def account_watch() -> None:
+    """Every minute: tell the operators (say) what watch_accounts finds in the latest readings."""
+    try:
+        told = json.loads(USAGE_TOLD_FILE.read_text())
+    except (OSError, ValueError):
+        told = {}
+    while True:
+        try:
+            before = dict(told)
+            for m in watch_accounts(fb.account_view(model_accounts(), time.time()), time.time(), told):
+                say(m)
+                print(f"floor usage alert: {m[:100]}", flush=True)
+            if told != before:
+                FLOOR_DIR.mkdir(parents=True, exist_ok=True)
+                tmp = USAGE_TOLD_FILE.with_suffix(".tmp")
+                tmp.write_text(json.dumps(told))
+                tmp.replace(USAGE_TOLD_FILE)
+        except Exception as e:
+            print(f"floor usage watch: {e}", flush=True)
+        time.sleep(60)
+
+
 def take_beacon(headers, raw: bytes) -> tuple[int, str]:
     """Accept a beacon signed by an active actor's key, about that actor (hive-runtime's protocol)."""
     if len(raw) > 128_000:
@@ -495,6 +564,17 @@ def merged_map(st: dict, evs: list[dict]) -> dict:
 
 # --- the bots view -------------------------------------------------------------------------------
 
+ACCOUNTS_FILE = Path(os.environ.get("FLOOR_ACCOUNTS_FILE") or WORK / ".usage" / "claude-accounts.json")
+
+
+def model_accounts() -> list[dict]:
+    """The model accounts' last usage readings (hive-runtime claude-usage.py, from a timer), if any."""
+    try:
+        return json.loads(ACCOUNTS_FILE.read_text()).get("accounts") or []
+    except (OSError, ValueError, AttributeError):
+        return []
+
+
 def facts() -> fb.Facts:
     st, evs = state(), events()
     with LOCK:
@@ -503,7 +583,7 @@ def facts() -> fb.Facts:
         up = list(FLOOR_UP)
     return fb.Facts(state=st, events=evs, beacons=beacons, samples=samples, dialogue=dialogue(), groups=GROUPS,
                     conf=CONF, floor_up=up, cos=cos_turns(), merged=merged_map(st, evs), merge_into=dict(MERGE_INTO),
-                    requests=open_requests(), started=STARTED, questions=question_texts(st))
+                    requests=open_requests(), started=STARTED, questions=question_texts(st), accounts=model_accounts())
 
 
 def open_requests() -> list[dict]:
@@ -555,7 +635,8 @@ def inboxes() -> tuple[list, list]:
 def api_bots(q: dict) -> dict:
     f = facts()
     bots = roster(f)
-    return {"now": f.now, "hive": hp.HIVE_ID, "head": client.head, "bots": bots, "machines": fb.machines(f, bots)}
+    return {"now": f.now, "hive": hp.HIVE_ID, "head": client.head, "bots": bots, "machines": fb.machines(f, bots),
+            "accounts": fb.account_view(f.accounts, f.now)}
 
 
 def api_bot(actor: str) -> dict:
@@ -594,6 +675,7 @@ def api_all(q: dict) -> dict:
     bots = roster(f)
     op, cos = inboxes()
     return {"now": f.now, "hive": hp.HIVE_ID, "head": client.head, "bots": bots, "machines": fb.machines(f, bots),
+            "accounts": fb.account_view(f.accounts, f.now), "warn_at": fb.USAGE_WARN,
             "needs": fb.needs(f, op, cos, bots), "stages": fb.work(f), "chats": fb.chats(f)}
 
 
@@ -895,7 +977,9 @@ def main() -> None:
     client.health()
     load_samples()
     load_alerted()
+    fb.USAGE_WARN = int(os.environ.get("FLOOR_USAGE_WARN") or fb.USAGE_WARN)
     threading.Thread(target=keep_log, daemon=True).start()
+    threading.Thread(target=account_watch, daemon=True).start()
     print(f"{hp.HIVE_ID} Floor on http://{a.bind}:{a.port} (view: {CONF.get('view', 'goals')})", flush=True)
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
 

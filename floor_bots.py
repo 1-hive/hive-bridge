@@ -70,8 +70,9 @@ class Facts:
     def __init__(self, *, state: dict, events: list[dict], beacons: dict, samples: dict, dialogue: list[dict],
                  groups: dict, conf: dict, floor_up: list[float], cos: dict | None = None,
                  merged: dict | None = None, merge_into: dict | None = None, requests: list[dict] | None = None, now: float | None = None,
-                 started: float = 0.0, questions: dict | None = None):
+                 started: float = 0.0, questions: dict | None = None, accounts: list[dict] | None = None):
         self.state, self.events, self.beacons, self.samples = state, events, beacons, samples
+        self.accounts = accounts or []       # model accounts' usage readings (hive-runtime claude-usage.py)
         self.dialogue, self.groups, self.conf, self.floor_up = dialogue, groups, conf, floor_up
         self.cos = cos or {}
         self.merged = merged or {}           # task -> False when its reviewed code isn't on its branch yet
@@ -661,6 +662,7 @@ def needs(f: Facts, inbox: list[dict], cos_inbox: list[dict], roster: list[dict]
                                f"Then tell the chief of staff in the Work group: “request {name} is handled” (or why "
                                "it won't be); it closes the request and this goes away"]),
                     "detail": full, "who": "operators"})
+    out += account_needs(account_view(f.accounts, f.now))
     order = {g: i for i, g in enumerate(GROUPS)}
     return sorted(out, key=lambda n: order.get(n.get("group"), len(GROUPS)))
 
@@ -764,6 +766,98 @@ def machines(f: Facts, roster: list[dict]) -> list[dict]:
     return out
 
 
+# --- model accounts: how much of each Claude subscription's usage limits is used -----------------------------
+# From hive-runtime claude-usage.py (a timer probes each account; FLOOR_ACCOUNTS_FILE): each window's utilization,
+# when it resets, extra usage, a refused login. Only what the probe saw: no account decides anything from it.
+USAGE_WARN = 90       # percent of a window that is a warning, and that the operators hear of once (FLOOR_USAGE_WARN)
+USAGE_STALE = 3600    # a reading older than this is shown as old and warns nobody
+WINDOW_NAMES = {"five_hour": "5-hour", "seven_day": "weekly", "seven_day_opus": "weekly Opus",
+                "seven_day_sonnet": "weekly Sonnet"}
+# a probe error that says the account's login itself was refused (not a timeout or a hitch of the probe)
+REFUSED = re.compile(r"\b401\b|revoked|expired|not logged in|authenticat|invalid (api key|token|bearer)|oauth token",
+                     re.I)
+
+
+def when(now: float, t: float | None) -> str:
+    """A reset time: "20:10 UTC (in 1h 05m)" within a day, else "Fri 14:00 UTC"."""
+    if not t:
+        return "?"
+    if t - now < 86400:
+        return time.strftime("%H:%M UTC", time.gmtime(t)) + f" (in {dur(t - now)})"
+    return time.strftime("%a %H:%M UTC", time.gmtime(t))
+
+
+def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[dict]:
+    """Each account as the Floor shows it: windows with percent used and reset, extra usage, error, a level
+    (ok, warn: a window at `warn`% or more, bad: a window full, on extra usage, or its login refused), and a
+    one-line summary. An old reading keeps its numbers but is level ok, unless the login is refused."""
+    warn = USAGE_WARN if warn is None else warn
+    out = []
+    for a in raw or []:
+        if not isinstance(a, dict) or not a.get("id"):
+            continue
+        read_at = a.get("read_at")
+        stale = not read_at or now - read_at > USAGE_STALE
+        wins = []
+        for k, w in (a.get("windows") or {}).items():
+            u = (w or {}).get("utilization")
+            if isinstance(u, (int, float)):
+                wins.append({"key": k, "name": WINDOW_NAMES.get(k, k.replace("_", " ")), "used": int(round(u * 100)),
+                             "resets_at": w.get("resets_at"), "resets": when(now, w.get("resets_at")),
+                             "full": w.get("status") == "rejected" or u >= 1})
+        over = bool(a.get("using_overage")) and not stale
+        err = a.get("error") or None
+        error = err if err and REFUSED.search(err) else None          # its login refused: the account's problem
+        hitch = err if err and not error else None                    # the probe failed (a timeout): ours, not the account's
+        if error or (not stale and (over or any(w["full"] for w in wins))):
+            level = "bad"
+        elif not stale and any(w["used"] >= warn for w in wins):
+            level = "warn"
+        else:
+            level = "ok"
+        bits = [f"{w['name']} {w['used']}%" for w in wins] + (["on extra usage"] if over else [])
+        if error:
+            bits.insert(0, f"login refused: {error}")
+        if hitch:
+            bits.append(f"last probe failed: {hitch}")
+        if stale:
+            bits.append(f"no reading for {dur(now - read_at)}" if read_at else "no reading yet")
+        out.append({"id": a["id"], "name": a.get("name") or a["id"], "used_by": a.get("used_by") or [],
+                    "windows": wins, "over": over, "error": error, "stale": stale, "level": level,
+                    "fix": a.get("fix"), "read_at": read_at, "summary": " · ".join(bits)})
+    return out
+
+
+def account_needs(view: list[dict]) -> list[dict]:
+    """"Needs you" items for accounts at the warning level or worse."""
+    out = []
+    for a in view:
+        if a["level"] == "ok":
+            continue
+        users = ", ".join(a["used_by"]) or "its agents"
+        if a["error"]:
+            out.append({"group": "fix", "tone": "bad", "short": f"{a['name']}'s login is refused",
+                        "title": f"{a['name']}'s login is refused", "text": f"{a['error']} · used by {users}",
+                        "steps": [a["fix"] or "Make a new token for that account (`claude setup-token` while signed in "
+                                  "to it) and store it where the hive keeps that account's token",
+                                  "Meanwhile its agents fall back to another account or model, or stop"],
+                        "who": "operators"})
+            continue
+        worst = max(a["windows"], key=lambda w: (w["full"], w["used"]))
+        past = worst["full"] or a["over"]
+        short = (f"{a['name']} is past its {worst['name']} limit" + (" (extra usage)" if a["over"] else "")
+                 if past else f"{a['name']} at {worst['used']}% of its {worst['name']} limit")
+        out.append({"group": "fix", "tone": "bad" if past else "warn", "short": short, "title": short,
+                    "text": f"{a['summary']} · {worst['name']} resets {worst['resets']} · used by {users}",
+                    "steps": [("Its agents' calls are charged as extra usage until it resets" if a["over"] else
+                               "At 100% its agents' calls are refused, or charged as extra usage if the account "
+                               "allows it, until the window resets"),
+                              "To spread the load, move agents to another account (for the OpenClaw bots: "
+                              "deploy/gateway-claude-account), or hold big tasks until it resets"],
+                    "who": "operators"})
+    return out
+
+
 def listed(items: list[str], n: int) -> str:
     """The first n items joined with " · ", then "+k more"."""
     return " · ".join(items[:n]) + (f" · +{len(items) - n} more" if len(items) > n else "")
@@ -788,6 +882,11 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
         bit = n["headline"][:1].lower() + n["headline"][1:]
         tail = dur(f.now - n["since"]) if n.get("since") and n["state"] in ("chat", "private", "task", "review") else ""
         lines.append(f"{EMOJI.get(n['state'], '▫️')} <b>{e(b['name'])}</b> {e(bit)}" + (f", {tail}" if tail else ""))
+    accs = account_view(f.accounts, f.now)
+    if accs:   # how much of each model account's limits is used
+        mark = {"bad": "🔴", "warn": "🟡"}
+        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '')}<b>{e(a['name'])}</b> {e(a['summary'])}"
+                                         for a in accs))
     wait = []
     for b in roster:
         for p in b["plate"]:

@@ -301,7 +301,33 @@ def watch_problem(actor: str, body: dict, t: float) -> str | None:
 USAGE_TOLD_FILE = FLOOR_DIR / "usage-told.json"
 
 
-def watch_accounts(view: list[dict], now: float, told: dict) -> list[str]:
+def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
+    """The operators hear when the hive moves to another account, and when it comes back; once each. A switch that
+    didn't fully apply is told once per move. A Floor that first sees the hive on its primary says nothing."""
+    if not sv:
+        return []
+    msgs, last = [], told.get("switch:on")
+    if last is None and not sv["away"]:
+        told["switch:on"] = sv["on"]
+        return []
+    if sv["on"] != last:
+        told["switch:on"] = sv["on"]
+        if sv["away"]:
+            msgs.append(f"🔀 The hive moved to {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "")
+                        + f". The chief of staff, reviewer.claude and the OpenClaw bots now use it; it returns to "
+                        f"{sv['primary_name']} when that is under {sv['back_under']:.0f}% again"
+                        + (f" (its window resets {fb.when(now, sv['until'])})" if sv["until"] else "") + ".")
+        else:
+            msgs.append(f"🔙 The hive is back on {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "") + ".")
+    k = f"switch:failed:{sv['on']}:{int(sv['since'] or 0)}"
+    if not sv["applied"] and k not in told:
+        told[k] = now
+        msgs.append(f"⚠️ Moving the hive to {sv['on_name']} didn't fully apply: {sv['detail'][:300]}. It's retried every "
+                    "5 minutes; the Floor shows it.")
+    return msgs
+
+
+def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = None) -> list[str]:
     """The messages for the operators about these accounts, each condition once: a window at the warning level once
     per window (its reset time), extra usage once per limit window, a refused login once until it reads fine again.
     An old reading tells nobody. `told` (key -> when) is updated; returns one message per account with news."""
@@ -309,6 +335,7 @@ def watch_accounts(view: list[dict], now: float, told: dict) -> list[str]:
     for a in view:
         users = ", ".join(a["used_by"]) or "its agents"
         news = []
+        resting = bool(sv and sv["away"] and a["id"] == sv["primary"])   # the hive moved off it: no limit news
         if a["error"]:
             if f"{a['id']}:refused" not in told:
                 told[f"{a['id']}:refused"] = now
@@ -321,11 +348,11 @@ def watch_accounts(view: list[dict], now: float, told: dict) -> list[str]:
             continue
         for w in a["windows"]:
             k = f"{a['id']}:{w['key']}:{round((w['resets_at'] or 0) / 3600)}"
-            if w["used"] >= fb.USAGE_WARN and k not in told:
+            if w["used"] >= fb.USAGE_WARN and k not in told and not resting:
                 told[k] = now
                 news.append(f"⚠️ {a['name']} has used {w['used']}% of its {w['name']} limit (resets {w['resets']}). "
                             f"It runs {users}.")
-        if a["over"]:
+        if a["over"] and not resting:
             soon = min((w for w in a["windows"] if w["full"]), key=lambda w: w["resets_at"] or 0, default=None)
             k = f"{a['id']}:extra:{round(((soon or {}).get('resets_at') or 0) / 3600)}"
             if k not in told:
@@ -338,7 +365,8 @@ def watch_accounts(view: list[dict], now: float, told: dict) -> list[str]:
                             "the load, move agents to another account. The Floor shows it; this won't repeat for this "
                             "window.")
             msgs.append("\n".join(news))
-    for k in [k for k, t in told.items() if now - t > 8 * 86400 and not k.endswith(":refused")]:
+    for k in [k for k, t in told.items() if isinstance(t, (int, float)) and now - t > 8 * 86400
+              and not k.endswith(":refused")]:
         told.pop(k)
     return msgs
 
@@ -352,7 +380,10 @@ def account_watch() -> None:
     while True:
         try:
             before = dict(told)
-            for m in watch_accounts(fb.account_view(model_accounts(), time.time()), time.time(), told):
+            u, now = model_usage(), time.time()
+            sv = fb.switch_view(u.get("switch") or {}, u.get("accounts") or [], now)
+            for m in watch_switch(sv, now, told) + watch_accounts(fb.account_view(u.get("accounts") or [], now), now,
+                                                                   told, sv):
                 say(m)
                 print(f"floor usage alert: {m[:100]}", flush=True)
             if told != before:
@@ -567,12 +598,22 @@ def merged_map(st: dict, evs: list[dict]) -> dict:
 ACCOUNTS_FILE = Path(os.environ.get("FLOOR_ACCOUNTS_FILE") or WORK / ".usage" / "claude-accounts.json")
 
 
-def model_accounts() -> list[dict]:
-    """The model accounts' last usage readings (hive-runtime claude-usage.py, from a timer), if any."""
+def model_usage() -> dict:
+    """The model accounts' last usage readings and the switch (hive-runtime claude-usage.py, from a timer)."""
     try:
-        return json.loads(ACCOUNTS_FILE.read_text()).get("accounts") or []
-    except (OSError, ValueError, AttributeError):
-        return []
+        d = json.loads(ACCOUNTS_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def model_accounts() -> list[dict]:
+    return model_usage().get("accounts") or []
+
+
+def usage_facts() -> dict:
+    u = model_usage()
+    return {"accounts": u.get("accounts") or [], "switch": u.get("switch") or {}}
 
 
 def facts() -> fb.Facts:
@@ -583,7 +624,7 @@ def facts() -> fb.Facts:
         up = list(FLOOR_UP)
     return fb.Facts(state=st, events=evs, beacons=beacons, samples=samples, dialogue=dialogue(), groups=GROUPS,
                     conf=CONF, floor_up=up, cos=cos_turns(), merged=merged_map(st, evs), merge_into=dict(MERGE_INTO),
-                    requests=open_requests(), started=STARTED, questions=question_texts(st), accounts=model_accounts())
+                    requests=open_requests(), started=STARTED, questions=question_texts(st), **usage_facts())
 
 
 def open_requests() -> list[dict]:
@@ -636,7 +677,7 @@ def api_bots(q: dict) -> dict:
     f = facts()
     bots = roster(f)
     return {"now": f.now, "hive": hp.HIVE_ID, "head": client.head, "bots": bots, "machines": fb.machines(f, bots),
-            "accounts": fb.account_view(f.accounts, f.now)}
+            "accounts": fb.account_view(f.accounts, f.now), "switch": fb.switch_view(f.switch, f.accounts, f.now)}
 
 
 def api_bot(actor: str) -> dict:
@@ -676,6 +717,7 @@ def api_all(q: dict) -> dict:
     op, cos = inboxes()
     return {"now": f.now, "hive": hp.HIVE_ID, "head": client.head, "bots": bots, "machines": fb.machines(f, bots),
             "accounts": fb.account_view(f.accounts, f.now), "warn_at": fb.USAGE_WARN,
+            "switch": fb.switch_view(f.switch, f.accounts, f.now),
             "needs": fb.needs(f, op, cos, bots), "stages": fb.work(f), "chats": fb.chats(f)}
 
 

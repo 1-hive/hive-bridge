@@ -70,9 +70,11 @@ class Facts:
     def __init__(self, *, state: dict, events: list[dict], beacons: dict, samples: dict, dialogue: list[dict],
                  groups: dict, conf: dict, floor_up: list[float], cos: dict | None = None,
                  merged: dict | None = None, merge_into: dict | None = None, requests: list[dict] | None = None, now: float | None = None,
-                 started: float = 0.0, questions: dict | None = None, accounts: list[dict] | None = None):
+                 started: float = 0.0, questions: dict | None = None, accounts: list[dict] | None = None,
+                 switch: dict | None = None):
         self.state, self.events, self.beacons, self.samples = state, events, beacons, samples
         self.accounts = accounts or []       # model accounts' usage readings (hive-runtime claude-usage.py)
+        self.switch = switch or {}           # which of them the hive runs on, and why (its "switch")
         self.dialogue, self.groups, self.conf, self.floor_up = dialogue, groups, conf, floor_up
         self.cos = cos or {}
         self.merged = merged or {}           # task -> False when its reviewed code isn't on its branch yet
@@ -662,7 +664,7 @@ def needs(f: Facts, inbox: list[dict], cos_inbox: list[dict], roster: list[dict]
                                f"Then tell the chief of staff in the Work group: “request {name} is handled” (or why "
                                "it won't be); it closes the request and this goes away"]),
                     "detail": full, "who": "operators"})
-    out += account_needs(account_view(f.accounts, f.now))
+    out += account_needs(account_view(f.accounts, f.now), switch_view(f.switch, f.accounts, f.now))
     order = {g: i for i, g in enumerate(GROUPS)}
     return sorted(out, key=lambda n: order.get(n.get("group"), len(GROUPS)))
 
@@ -828,11 +830,38 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
     return out
 
 
-def account_needs(view: list[dict]) -> list[dict]:
-    """"Needs you" items for accounts at the warning level or worse."""
+def switch_view(sw: dict, raw: list[dict], now: float) -> dict | None:
+    """Which account the hive runs on (claude-usage.py's "switch"): away when it isn't the primary."""
+    if not isinstance(sw, dict) or not sw.get("on"):
+        return None
+    names = {a.get("id"): a.get("name") or a.get("id") for a in raw or [] if isinstance(a, dict)}
+    away = sw["on"] != sw.get("primary")
+    out = {"on": sw["on"], "on_name": names.get(sw["on"], sw["on"]), "primary": sw.get("primary"),
+           "primary_name": names.get(sw.get("primary"), sw.get("primary")), "away": away, "since": sw.get("since"),
+           "reason": sw.get("reason"), "until": sw.get("until"), "applied": sw.get("applied", True),
+           "detail": sw.get("detail") or "", "back_under": sw.get("back_under") or (sw.get("at") or 95) - 5}
+    out["line"] = (f"The hive runs on {out['on_name']} since {time.strftime('%H:%M', time.gmtime(out['since'] or now))} UTC"
+                   + (f" ({out['reason']})" if out["reason"] else "")
+                   + f"; back to {out['primary_name']} when it has room"
+                   + (f" (its window resets {when(now, out['until'])})" if out["until"] else "")) if away else \
+        f"The hive runs on {out['on_name']}"
+    return out
+
+
+def account_needs(view: list[dict], sw: dict | None = None) -> list[dict]:
+    """"Needs you" items for accounts at the warning level or worse. An account the hive has moved off (the switch)
+    isn't one: its agents aren't using it. A switch that didn't fully apply is."""
     out = []
+    if sw and not sw["applied"]:
+        out.append({"group": "fix", "tone": "bad", "short": f"Moving the hive to {sw['on_name']} didn't fully apply",
+                    "title": f"Moving the hive to {sw['on_name']} didn't fully apply", "text": sw["detail"],
+                    "steps": ["It is tried again at the next probe (every 5 minutes)",
+                              "If it keeps failing: on vm2, deploy/claude-switch-apply " + sw["on"] + " shows what fails"],
+                    "who": "operators"})
     for a in view:
         if a["level"] == "ok":
+            continue
+        if sw and sw["away"] and a["id"] == sw["primary"] and not a["error"]:
             continue
         users = ", ".join(a["used_by"]) or "its agents"
         if a["error"]:
@@ -885,8 +914,12 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
     accs = account_view(f.accounts, f.now)
     if accs:   # how much of each model account's limits is used
         mark = {"bad": "🔴", "warn": "🟡"}
-        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '')}<b>{e(a['name'])}</b> {e(a['summary'])}"
+        sv = switch_view(f.switch, f.accounts, f.now)
+        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and a['id'] == sv['primary']) else '💤'}"
+                                         f"<b>{e(a['name'])}</b> {e(a['summary'])}" + (" ◀ in use" if sv and sv["away"] and a["id"] == sv["on"] else "")
                                          for a in accs))
+        if sv and sv["away"]:
+            lines.append("🔀 " + e(sv["line"]))
     wait = []
     for b in roster:
         for p in b["plate"]:

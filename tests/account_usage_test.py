@@ -105,7 +105,51 @@ def told_once():
     print("PASSED: the operators hear of 90 %, extra usage and a refused login once each per window")
 
 
+def switched():
+    accs = [reading("hive", 0.96, 0.72), reading("andy", 0.06, 0.11)]
+    away = {"on": "andy", "primary": "hive", "fallback": "andy", "at": 95, "back_under": 90, "since": NOW - 600,
+            "reason": "Hive's Claude at 96% of its 5-hour limit", "until": NOW + 3600, "applied": True,
+            "detail": "on andy: …"}
+    sv = fb.switch_view(away, accs, NOW)
+    assert sv["away"] and sv["on_name"] == "Andy's Claude" and sv["line"].startswith(
+        "The hive runs on Andy's Claude since " + time.strftime("%H:%M", time.gmtime(NOW - 600)) + " UTC (Hive's Claude at 96%"), sv
+    assert "back to Hive's Claude when it has room (its window resets " in sv["line"]
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=accs, switch=away)
+    needs = fb.needs(f, [], [], [])
+    assert needs == [], f"the hive moved off it: no Fix item for the primary's limit ({needs})"
+    text = fb.status(f, [], needs)["text"]
+    assert "🔋 💤<b>Hive's Claude</b> 5-hour 96% · weekly 72% │ <b>Andy's Claude</b> 5-hour 6% · weekly 11% ◀ in use" in text, text
+    assert "🔀 The hive runs on Andy's Claude since" in text
+    f.switch = {**away, "applied": False, "detail": "on andy: protocosmo/main: FAILED to set anthropic:andy anthropic:hive"}
+    assert [n["short"] for n in fb.needs(f, [], [], [])] == ["Moving the hive to Andy's Claude didn't fully apply"]
+    home = {**away, "on": "hive", "reason": "Hive's Claude is under 90% again", "until": None}
+    f.switch = home
+    assert "🔀" not in fb.status(f, [], [])["text"] and fb.needs(f, [], [], [])[0]["short"].startswith("Hive's Claude at 96%"), \
+        "on the primary again: its limit is news again"
+
+    told: dict = {}
+    w = lambda s: floor.watch_switch(fb.switch_view(s, accs, NOW), NOW, told)
+    assert w(home) == [] and told["switch:on"] == "hive", "first sight, on the primary: silent"
+    m = w(away)
+    assert len(m) == 1 and m[0].startswith("🔀 The hive moved to Andy's Claude: Hive's Claude at 96% of its 5-hour limit. ") \
+        and "returns to Hive's Claude when that is under 90% again (its window resets" in m[0], m
+    assert w(away) == [], "once"
+    bad = {**away, "applied": False, "detail": "protocosmo/main: FAILED"}
+    m = w(bad)
+    assert len(m) == 1 and m[0].startswith("⚠️ Moving the hive to Andy's Claude didn't fully apply: protocosmo/main: FAILED"), m
+    assert w(bad) == []
+    m = w(home)
+    assert m == ["🔙 The hive is back on Hive's Claude: Hive's Claude is under 90% again."], m
+    told2: dict = {}
+    assert len(floor.watch_switch(fb.switch_view(away, accs, NOW), NOW, told2)) == 1, "first sight, away: told"
+    quiet = floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, fb.switch_view(away, accs, NOW))
+    assert quiet == [], f"the resting primary's 96 % isn't news ({quiet})"
+    print("PASSED: the Floor shows which account the hive runs on; the operators hear of each move and return once")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
     told_once()
+    switched()

@@ -109,9 +109,33 @@ def account_limit():
         raise AssertionError(f"no plate for the assigned task: {by['worker.protocosmopopos']}")
     st = fb.status(f, roster, out)
     assert "protocosmopopos can't run" in st["head"] or "protocosmopopos" in st["text"], st
+    assert "Top up" in fix[0]["steps"][0], fix
+
+
+def account_refused():
+    """A worker whose sidecar reports its model login refused (protocosmo, 2026-11-24 to 12-01: revoked token, every
+    turn on the qwen fallback) can't run, and the fix asks for a working login, not a top-up."""
+    now = time.time()
+    tasks = {"t-8": {"id": "t-8", "status": "in_progress", "owner": "worker.protocosmo", "title": "S2 memory design"}}
+    actors = {"worker.protocosmo": {"class": "worker", "declaration": {"harness": "openclaw"}}}
+    evs = [{"type": "task.assigned", "task": "t-8", "recorded_at": "2026-11-24T14:15:00Z", "actor": {"id": "cos"},
+            "data": {"assignee": "worker.protocosmo"}}]
+    prob = ("its model account was refused: anthropic/claude-opus-5-5 login anthropic:protocosmo refused (revoked or "
+            "expired), last 11-25 08:17 UTC; its turns fall back to singularitycompute/qwen/qwen3.8-27b")
+    beacons = {"worker.protocosmo": {"received": now - 5, "body": {"kind": "agent", "problem": prob, "last_step": now - 60}}}
+    f = fb.Facts(state={"tasks": tasks, "actors": actors}, events=evs, beacons=beacons, samples={}, dialogue=[],
+                 groups={}, conf={}, floor_up=[], now=now)
+    roster = [fb.bot(f, a) for a in actors]
+    b = roster[0]
+    assert b["now"]["state"] == "cantrun" and "revoked" in b["now"]["detail"], b["now"]
+    fix = [n for n in fb.needs(f, [], [], roster) if n["group"] == "fix"]
+    assert [n["title"] for n in fix] == ["protocosmo can't work"], fix
+    assert fix[0]["steps"][0].startswith("Give it a working login") and "1 task" in fix[0]["text"], fix
 
 
 if __name__ == "__main__":
     main()
     account_limit()
-    print("PASSED: a worker out of model credit can't run and shows under Fix; other sidecar problems stay notes")
+    account_refused()
+    print("PASSED: a worker out of model credit, or with its model login refused, can't run and shows under Fix; "
+          "other sidecar problems stay notes")

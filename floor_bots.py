@@ -255,6 +255,9 @@ def request_line(f: Facts, req: dict) -> tuple[str, str, str]:
 # A beacon problem that is the agent's model account out of money (hive-runtime's reviewer runner, and an OpenClaw
 # sidecar from the agent's last failed turn): any agent with it can't run, a worker as much as a reviewer.
 ACCOUNT_LIMIT = "its model account hit a usage limit"
+# Its model login refused (an OpenClaw sidecar, from the agent's auth state: a revoked or expired token). The agent
+# still answers on a fallback model, but that one can't do the work (protocosmo on qwen, 2026-11-24 to 12-01).
+ACCOUNT_REFUSED = "its model account was refused"
 
 
 def now_line(f: Facts, actor: str, cls: str, plate_: list[dict]) -> dict:
@@ -291,7 +294,7 @@ def now_line(f: Facts, actor: str, cls: str, plate_: list[dict]) -> dict:
     model = model_name(ep[2] if ep else None) or model_name(((f.state.get("actors") or {}).get(actor, {})
                                                              .get("declaration") or {}).get("model_route"))
     if body.get("kind") == "reviewer" and body.get("problem") and not body.get("reviewing") \
-            or ACCOUNT_LIMIT in (body.get("problem") or ""):
+            or ACCOUNT_LIMIT in (body.get("problem") or "") or ACCOUNT_REFUSED in (body.get("problem") or ""):
         return {"state": "cantrun", "headline": "Can't run", "detail": body["problem"][:200], "active": False}
     if body.get("reviewing"):
         r = body["reviewing"]
@@ -610,11 +613,13 @@ def needs(f: Facts, inbox: list[dict], cos_inbox: list[dict], roster: list[dict]
         if b["class"] != "worker" or b["now"]["state"] != "cantrun" or not b["plate"]:
             continue
         n = len(b["plate"])
+        fix = ("Give it a working login for that model (a new token, or another account); the agent picks up again "
+               "on its next turn" if ACCOUNT_REFUSED in (b["now"].get("detail") or "") else
+               "Top up or raise the limit on that model account (whoever owns it); the agent picks up again on its "
+               "next turn")
         out.append({"group": "fix", "short": f"{b['name']} can't work", "tone": "bad", "title": f"{b['name']} can't work",
                     "text": f"{b['now'].get('detail') or b['now']['headline']} · {n} task{'s' if n > 1 else ''} on its plate",
-                    "steps": ["Top up or raise the limit on that model account (whoever owns it); the agent picks up "
-                              "again on its next turn",
-                              "Meanwhile the chief of staff can move tasks that can run elsewhere"],
+                    "steps": [fix, "Meanwhile the chief of staff can move tasks that can run elsewhere"],
                     "who": "operators"})
     for tid, merged in f.merged.items():
         if merged is False:

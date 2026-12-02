@@ -148,6 +148,26 @@ def paused():
           "and answered in order after it resumes")
 
 
+def alerts_to_work():
+    """The Floor's alerts go to the operators' chat; one marked everyone (the hive paused or resumed) to the work
+    group too, not to a conversation group."""
+    b = load()
+    b.CHATS.clear()
+    b.CHATS.update({-100: {"chat_id": -100, "name": "work", "mode": "all"},
+                    -200: {"chat_id": -200, "name": "protobots", "mode": "mention"}})
+    sent = []
+    b.tg = lambda method, **p: sent.append((p["chat_id"], p["text"])) or {}
+    b.floor_get = lambda path: {"alerts": [{"t": 1.0, "text": "⚠️ Astra can't run"},
+                                           {"t": 2.0, "text": "⏸ The hive is paused: x.", "everyone": True}]}
+    st = {}
+    b.save_state = lambda st: None
+    b.relay_floor_alerts(st)
+    assert sent == [(1, "⚠️ Astra can't run"), (1, "⏸ The hive is paused: x."), (-100, "⏸ The hive is paused: x.")], sent
+    assert st["floor_alert_t"] == 2.0
+    print("PASSED: the Floor's pause and resume messages reach the work group as well as the operators")
+
+
 if __name__ == "__main__":
     main()
     paused()
+    alerts_to_work()

@@ -2122,7 +2122,8 @@ def ping_cos_idle(st: dict, chat_cmd: str, state: dict | None = None) -> None:
 
 def relay_floor_alerts(st: dict) -> None:
     """Send the operators the Floor's alerts (an agent reporting a problem for 10 min, and its recovery). A Floor
-    without the bot's token (it faces the internet) queues them at /api/alerts; each is sent once."""
+    without the bot's token (it faces the internet) queues them at /api/alerts; each is sent once. One marked
+    "everyone" (the hive paused or resumed) goes to the work group (chats in mode "all") as well."""
     try:
         alerts = floor_get(f"/api/alerts?after={st.get('floor_alert_t', 0)}").get("alerts") or []
     except Exception:
@@ -2133,6 +2134,10 @@ def relay_floor_alerts(st: dict) -> None:
         except Exception as e:
             log(f"floor alert not sent: {e}")
             break
+        if a.get("everyone"):
+            for cid, c in CHATS.items():
+                if c.get("mode") == "all" and cid != ALLOW["chat_id"]:
+                    safe("sendMessage", chat_id=cid, text=a["text"][:4000])
         st["floor_alert_t"] = a["t"]
         save_state(st)
         log(f"floor alert sent: {a['text'][:80]}")

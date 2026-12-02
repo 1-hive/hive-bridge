@@ -240,12 +240,16 @@ def save_alerted() -> None:
         print(f"floor alerted: {e}", flush=True)
 
 
-def say(text: str) -> None:
-    """One message to the operators' chat. A Floor that holds the bot's token (telegram-token) sends it itself, off
-    the request thread; a deployment that keeps the token from the Floor (proto-hive: it faces the internet) gets it
-    from /api/alerts, where the bridge picks it up and sends it."""
+EVERYONE = ("⏸ The hive is paused", "▶️ The hive resumed")   # news for the work group too, not just the operators
+
+
+def say(text: str, everyone: bool = False) -> None:
+    """One message to the operators' chat (and, with everyone, to the work group: telegram-groups.json's chats in mode
+    "all"). A Floor that holds the bot's token (telegram-token) sends it itself, off the request thread; a deployment
+    that keeps the token from the Floor (proto-hive: it faces the internet) gets it from /api/alerts, where the bridge
+    picks it up and sends it. Fixed text, no model."""
     if not (CFG / "telegram-token").is_file():
-        ALERTS.append({"t": time.time(), "text": text[:4000]})
+        ALERTS.append({"t": time.time(), "text": text[:4000], **({"everyone": True} if everyone else {})})
         del ALERTS[:-50]
         return
 
@@ -254,9 +258,13 @@ def say(text: str) -> None:
             import urllib.parse
             import urllib.request
             token = (CFG / "telegram-token").read_text().strip()
-            chat = json.loads((CFG / "telegram.json").read_text())["chat_id"]
-            data = urllib.parse.urlencode({"chat_id": chat, "text": text[:4000]}).encode()
-            urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=30).read()
+            chats = [json.loads((CFG / "telegram.json").read_text())["chat_id"]]
+            if everyone and (CFG / "telegram-groups.json").is_file():
+                chats += [c["chat_id"] for c in json.loads((CFG / "telegram-groups.json").read_text()).get("chats", [])
+                          if c.get("mode") == "all" and c["chat_id"] not in chats]
+            for chat in chats:
+                data = urllib.parse.urlencode({"chat_id": chat, "text": text[:4000]}).encode()
+                urllib.request.urlopen(f"https://api.telegram.org/bot{token}/sendMessage", data, timeout=30).read()
         except Exception as e:
             print(f"floor alert not sent: {e}", flush=True)
     threading.Thread(target=send, daemon=True).start()
@@ -313,9 +321,7 @@ def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
         msgs.append(f"⏸ The hive is paused: {sv['pause_reason'] or 'paused'}. The chief of staff, reviewer.claude and "
                     "the OpenClaw bots are stopped so nothing runs on extra usage, and messages to the chief of staff "
                     "are held. It resumes by itself when an account has room"
-                    + (f" ({fb.when(now, sv['resume_at'])})" if sv["resume_at"] else "")
-                    + ". To run anyway, on vm2: take \"pause\" out of deploy/claude-accounts.json, then "
-                    "deploy/hive-pause resume.")
+                    + (f" ({fb.when(now, sv['resume_at'])})" if sv["resume_at"] else "") + ".")
     elif not sv["paused"] and told.get("switch:paused"):
         told.pop("switch:paused")
         resumed = True
@@ -399,7 +405,7 @@ def account_watch() -> None:
             sv = fb.switch_view(u.get("switch") or {}, u.get("accounts") or [], now)
             for m in watch_switch(sv, now, told) + watch_accounts(fb.account_view(u.get("accounts") or [], now), now,
                                                                    told, sv):
-                say(m)
+                say(m, everyone=m.startswith(EVERYONE))
                 print(f"floor usage alert: {m[:100]}", flush=True)
             if told != before:
                 FLOOR_DIR.mkdir(parents=True, exist_ok=True)

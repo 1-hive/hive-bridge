@@ -186,6 +186,12 @@ def paused_floor():
     told2: dict = {}
     assert len(floor.watch_switch(fb.switch_view(p, accs, NOW), NOW, told2)) == 1, "first sight, paused: told"
     assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "paused: no limit news"
+    assert "vm2" not in m[0] if (m := floor.watch_switch(fb.switch_view(p, accs, NOW), NOW, {})) else False, \
+        "the pause message is for everyone: no operator instructions"
+    floor.ALERTS.clear()
+    for msg in [m[0], "🔀 The hive moved to Andy's Claude: x.", "▶️ The hive resumed on Hive's Claude."]:
+        floor.say(msg, everyone=msg.startswith(floor.EVERYONE))
+    assert [a.get("everyone", False) for a in floor.ALERTS] == [True, False, True], floor.ALERTS
     print("PASSED: the Floor shows the pause (no Fix items for the full accounts); the operators hear of the pause "
           "and the resume once each")
 

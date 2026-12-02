@@ -148,8 +148,51 @@ def switched():
     print("PASSED: the Floor shows which account the hive runs on; the operators hear of each move and return once")
 
 
+def paused_floor():
+    accs = [reading("hive", 0.2, 1.0, over=True), reading("andy", 1.0, 0.5, over=True)]
+    for a in accs:
+        a["windows"]["seven_day"]["status"] = "rejected" if a["windows"]["seven_day"]["utilization"] >= 1 else "allowed"
+    why = ("both Claude accounts are at their limits: Hive's Claude at 100% of its weekly limit (extra usage); "
+           "Andy's Claude at 100% of its 5-hour limit (extra usage)")
+    p = {"on": "andy", "primary": "hive", "fallback": "andy", "at": 95, "since": NOW - 7200, "reason": "x", "until": None,
+         "paused": True, "paused_since": NOW - 300, "pause_reason": why, "resume_at": NOW + 3600, "applied": True,
+         "detail": "paused (auto): froze 26 processes"}
+    sv = fb.switch_view(p, accs, NOW)
+    assert sv["paused"] and sv["line"] == (
+        f"The hive is paused since {time.strftime('%H:%M', time.gmtime(NOW - 300))} UTC ({why}); it resumes by itself "
+        f"when an account has room ({fb.when(NOW, NOW + 3600)}). Messages to the chief of staff are held until then"), sv["line"]
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=accs, switch=p)
+    assert fb.needs(f, [], [], []) == [], "paused: the accounts' limits aren't Fix items"
+    text = fb.status(f, [], [])["text"]
+    assert "⏸ The hive is paused since" in text and "◀ in use" not in text and "🔀" not in text, text
+    f.switch = {**p, "applied": False, "detail": "kill: no such process"}
+    assert [n["short"] for n in fb.needs(f, [], [], [])] == ["Pausing the hive didn't fully apply"]
+
+    told: dict = {"switch:on": "andy"}
+    w = lambda s: floor.watch_switch(fb.switch_view(s, accs, NOW), NOW, told)
+    m = w(p)
+    assert len(m) == 1 and m[0].startswith(f"⏸ The hive is paused: {why}. The chief of staff, reviewer.claude and the "
+                                           "OpenClaw bots are stopped") and "It resumes by itself when an account has room (" in m[0], m
+    assert w(p) == [], "once"
+    m = w({**p, "applied": False, "detail": "kill: no such process"})
+    assert len(m) == 1 and m[0].startswith("⚠️ Pausing the hive didn't fully apply: kill: no such process"), m
+    back = {**p, "paused": False, "paused_since": None, "on": "hive", "reason": "Andy's Claude is near its limit too",
+            "pause_reason": "Hive's Claude has room again (3% of its weekly limit)", "resume_at": None, "since": NOW}
+    m = w(back)
+    assert m == ["▶️ The hive resumed on Hive's Claude: Hive's Claude has room again (3% of its weekly limit). Held "
+                 "messages to the chief of staff are answered now."], m
+    assert w(back) == [] and told["switch:on"] == "hive", "the resume says where it runs: no separate move message"
+    told2: dict = {}
+    assert len(floor.watch_switch(fb.switch_view(p, accs, NOW), NOW, told2)) == 1, "first sight, paused: told"
+    assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "paused: no limit news"
+    print("PASSED: the Floor shows the pause (no Fix items for the full accounts); the operators hear of the pause "
+          "and the resume once each")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
     told_once()
     switched()
+    paused_floor()

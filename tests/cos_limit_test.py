@@ -106,5 +106,48 @@ def main():
           "answered in order when it's back; real answers mentioning a limit pass through")
 
 
+def paused():
+    """The hive paused (deploy/hive-pause's file): no chat is started; messages are held, the operators told once,
+    a group asker told once; once the file is gone, the held messages are answered in order."""
+    b = load()
+    clock = [1796225000.0]
+    b.time.time = lambda: clock[0]
+    sent, asked = [], []
+    b.safe = lambda method, **p: sent.append((p["chat_id"], p["text"])) if method == "sendMessage" else {}
+    b.ask_cos = lambda item: asked.append(item[1]) or "Done."
+    b.send_attachments = lambda found, chat_id: []
+    b.take_task_lines = lambda reply, target: reply
+    b.PAUSE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    b.PAUSE_FILE.write_text(json.dumps({"since": clock[0] - 60, "by": "auto", "until": clock[0] + 3600,
+                                        "reason": "both Claude accounts are at their limits"}))
+    work = {"chat_id": -100, "reply_to": 7}
+    b.chat_step(("cos chat", "ben: status?", True, work))
+    b.chat_step(("cos chat", "ping: task escalated", False, None))
+    b.chat_step(("cos chat", "ben: hello?", True, work))
+    assert asked == [], "paused: no chat started"
+    assert [c for c, _ in sent] == [1, -100], sent
+    assert sent[0][1] == ("⏸ The hive is paused (both Claude accounts are at their limits), so the chief of staff "
+                          "doesn't answer now: messages to it are held and answered in order when the hive resumes, "
+                          "about 16:23 UTC."), sent[0][1]
+    assert sent[1][1].startswith("(The hive is paused: its Claude accounts are at their usage limits. Your message is "
+                                 "saved") and "about 16:23 UTC" in sent[1][1], sent[1][1]
+    clock[0] += 3000
+    b.chat_step(None)
+    assert asked == [] and len(b.cos_limit()["held"]) == 3, "still paused: no retry"
+    b.PAUSE_FILE.unlink()
+    b.chat_step(None)
+    assert asked == ["ben: status?"] and sent[2] == (1, "✅ The chief of staff is back after 0.8 h (the hive was paused); "
+                                                       "answering 3 held messages now."), sent
+    while not b.CHAT.empty():
+        b.chat_step(b.CHAT.get())
+    assert asked == ["ben: status?", "ping: task escalated", "ben: hello?"] and b.cos_limit() == {}, asked
+    b.PAUSE_FILE.write_text("{")
+    b.chat_step(("cos chat", "andy: hi", True, None))
+    assert asked[-1] == "ben: hello?" and "by hand" in sent[-1][1], "a half-written pause file still holds"
+    print("PASSED: while the hive is paused, messages to the chief of staff are held (operators and asker told once) "
+          "and answered in order after it resumes")
+
+
 if __name__ == "__main__":
     main()
+    paused()

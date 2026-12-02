@@ -2902,6 +2902,25 @@ COS_LIMIT = STATE.parent / "cos-limit.json"   # {"since", "line", "tried", "told
 COS_LIMIT_RETRY = 1200   # seconds between tries of the oldest held message while at the limit
 COS_LIMIT_HOLD = 50      # held messages kept; past that the oldest background ping is dropped
 COS_LIMIT_ADMIN = "https://claude.ai/admin-settings/usage"
+# The hive paused (proto-hive deploy/hive-pause, run by hive-runtime claude-usage.py when no Claude account has room,
+# or by hand): {"since", "by", "reason", "until"}. While it exists, messages to the chief of staff are held as at a
+# usage limit (no chat is started); they are answered in order once it's gone.
+PAUSE_FILE = Path(os.environ.get("HIVE_PAUSE_FILE") or hp.WORK_DIR / ".usage" / "hive-paused.json")
+
+
+def hive_pause() -> dict | None:
+    try:
+        d = json.loads(PAUSE_FILE.read_text())
+        return d if isinstance(d, dict) else {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}   # there, but unreadable or half-written: still paused
+
+
+def pause_until(pause: dict) -> str:
+    u = pause.get("until")
+    return f", about {time.strftime('%H:%M UTC', time.gmtime(u))}" if isinstance(u, (int, float)) and u > time.time() else ""
 
 
 def limit_line(reply: str) -> str | None:
@@ -2929,7 +2948,7 @@ def save_cos_limit(lim: dict) -> None:
         log(f"cos limit state: {e}")
 
 
-def hold_for_limit(lim: dict, item: tuple) -> None:
+def hold_for_limit(lim: dict, item: tuple, pause: dict | None = None) -> None:
     """Keep a message for when the chief of staff is back. A human writing in a chat other than the operators' (who
     got the alert) is told once per limit spell, instead of seeing nothing or the raw limit line."""
     cmd, text, human, target = item
@@ -2944,8 +2963,11 @@ def hold_for_limit(lim: dict, item: tuple) -> None:
         told.append(chat_id)
         thread = {"reply_to_message_id": target["reply_to"], "allow_sending_without_reply": True} \
             if target and target.get("reply_to") else {}
-        safe("sendMessage", chat_id=chat_id, text="(The chief of staff is out of usage for now. Your message is saved "
-             "and it will answer when it's back; the operators know.)", **thread)
+        safe("sendMessage", chat_id=chat_id, text=(
+            f"(The hive is paused: its Claude accounts are at their usage limits. Your message is saved and the chief "
+            f"of staff answers it when the hive resumes{pause_until(pause)}; the operators know.)" if pause is not None
+            else "(The chief of staff is out of usage for now. Your message is saved and it will answer when it's "
+                 "back; the operators know.)"), **thread)
 
 
 def ask_cos(item: tuple) -> str:
@@ -2995,14 +3017,20 @@ def chat_step(item: tuple | None) -> None:
     are answered in order."""
     lim = cos_limit()
     retry = item is None
+    pause = hive_pause()
     if retry:
-        if not lim or not lim.get("held") or time.time() - lim.get("tried", 0) < COS_LIMIT_RETRY:
+        if not lim or not lim.get("held") or pause is not None or time.time() - lim.get("tried", 0) < COS_LIMIT_RETRY:
             return
         item = tuple(lim["held"][0])
-    elif lim:
-        hold_for_limit(lim, item)
+    elif lim or pause is not None:
+        if not lim:   # the pause itself the operators hear from the Floor; this, that messages wait for its end
+            lim = {"since": time.time(), "told": [ALLOW["chat_id"]], "held": [], "paused": True}
+            safe("sendMessage", chat_id=ALLOW["chat_id"], text=(
+                f"⏸ The hive is paused ({(pause or {}).get('reason') or 'by hand'}), so the chief of staff doesn't "
+                f"answer now: messages to it are held and answered in order when the hive resumes{pause_until(pause or {})}."))
+        hold_for_limit(lim, item, pause)
         save_cos_limit(lim)
-        log("chat: held (chief of staff at a usage limit)")
+        log("chat: held (" + ("the hive is paused" if pause is not None else "chief of staff at a usage limit") + ")")
         return
     tag, reply = take_model(ask_cos(item))
     line = limit_line(reply)
@@ -3024,7 +3052,7 @@ def chat_step(item: tuple | None) -> None:
         save_cos_limit({})
         hours = (time.time() - lim.get("since", time.time())) / 3600
         safe("sendMessage", chat_id=ALLOW["chat_id"], text=(
-            f"✅ The chief of staff is back after {hours:.1f} h"
+            f"✅ The chief of staff is back after {hours:.1f} h" + (" (the hive was paused)" if lim.get("paused") else "")
             + (f"; answering {len(rest) + (1 if retry else 0)} held messages now." if rest or retry else ".")))
         log(f"chat: chief of staff back; {len(rest)} more held")
         for h in rest:

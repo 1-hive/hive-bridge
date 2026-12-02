@@ -845,6 +845,14 @@ def switch_view(sw: dict, raw: list[dict], now: float) -> dict | None:
                    + f"; back to {out['primary_name']} when it has room"
                    + (f" (its window resets {when(now, out['until'])})" if out["until"] else "")) if away else \
         f"The hive runs on {out['on_name']}"
+    out.update(paused=bool(sw.get("paused")), paused_since=sw.get("paused_since"), pause_reason=sw.get("pause_reason"),
+               resume_at=sw.get("resume_at"))
+    if out["paused"]:   # no account has room: the hive stops rather than run on extra usage (deploy/hive-pause)
+        out["line"] = (f"The hive is paused since {time.strftime('%H:%M', time.gmtime(out['paused_since'] or now))} UTC"
+                       + (f" ({out['pause_reason']})" if out["pause_reason"] else "")
+                       + "; it resumes by itself when an account has room"
+                       + (f" ({when(now, out['resume_at'])})" if out["resume_at"] else "")
+                       + ". Messages to the chief of staff are held until then")
     return out
 
 
@@ -853,16 +861,19 @@ def account_needs(view: list[dict], sw: dict | None = None) -> list[dict]:
     isn't one: its agents aren't using it. A switch that didn't fully apply is."""
     out = []
     if sw and not sw["applied"]:
-        out.append({"group": "fix", "tone": "bad", "short": f"Moving the hive to {sw['on_name']} didn't fully apply",
-                    "title": f"Moving the hive to {sw['on_name']} didn't fully apply", "text": sw["detail"],
+        what = "Pausing the hive" if sw["paused"] else f"Moving the hive to {sw['on_name']}"
+        out.append({"group": "fix", "tone": "bad", "short": f"{what} didn't fully apply",
+                    "title": f"{what} didn't fully apply", "text": sw["detail"],
                     "steps": ["It is tried again at the next probe (every 5 minutes)",
-                              "If it keeps failing: on vm2, deploy/claude-switch-apply " + sw["on"] + " shows what fails"],
+                              "If it keeps failing: on vm2, " + ("deploy/hive-pause status shows what still runs"
+                                                                 if sw["paused"] else
+                                                                 "deploy/claude-switch-apply " + sw["on"] + " shows what fails")],
                     "who": "operators"})
     for a in view:
         if a["level"] == "ok":
             continue
-        if sw and sw["away"] and a["id"] == sw["primary"] and not a["error"]:
-            continue
+        if sw and (sw["paused"] or (sw["away"] and a["id"] == sw["primary"])) and not a["error"]:
+            continue   # the hive moved off it, or is paused: its limit isn't something to fix
         users = ", ".join(a["used_by"]) or "its agents"
         if a["error"]:
             out.append({"group": "fix", "tone": "bad", "short": f"{a['name']}'s login is refused",
@@ -915,10 +926,13 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
     if accs:   # how much of each model account's limits is used
         mark = {"bad": "🔴", "warn": "🟡"}
         sv = switch_view(f.switch, f.accounts, f.now)
-        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and a['id'] == sv['primary']) else '💤'}"
-                                         f"<b>{e(a['name'])}</b> {e(a['summary'])}" + (" ◀ in use" if sv and sv["away"] and a["id"] == sv["on"] else "")
+        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] == sv['primary']) else '💤'}"
+                                         f"<b>{e(a['name'])}</b> {e(a['summary'])}"
+                                         + (" ◀ in use" if sv and sv["away"] and not sv["paused"] and a["id"] == sv["on"] else "")
                                          for a in accs))
-        if sv and sv["away"]:
+        if sv and sv["paused"]:
+            lines.append("⏸ " + e(sv["line"]))
+        elif sv and sv["away"]:
             lines.append("🔀 " + e(sv["line"]))
     wait = []
     for b in roster:

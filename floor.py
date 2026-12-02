@@ -307,10 +307,23 @@ def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
     if not sv:
         return []
     msgs, last = [], told.get("switch:on")
-    if last is None and not sv["away"]:
-        told["switch:on"] = sv["on"]
-        return []
-    if sv["on"] != last:
+    resumed = False
+    if sv["paused"] and not told.get("switch:paused"):
+        told["switch:paused"] = sv["paused_since"] or now
+        msgs.append(f"⏸ The hive is paused: {sv['pause_reason'] or 'paused'}. The chief of staff, reviewer.claude and "
+                    "the OpenClaw bots are stopped so nothing runs on extra usage, and messages to the chief of staff "
+                    "are held. It resumes by itself when an account has room"
+                    + (f" ({fb.when(now, sv['resume_at'])})" if sv["resume_at"] else "")
+                    + ". To run anyway, on vm2: take \"pause\" out of deploy/claude-accounts.json, then "
+                    "deploy/hive-pause resume.")
+    elif not sv["paused"] and told.get("switch:paused"):
+        told.pop("switch:paused")
+        resumed = True
+        msgs.append(f"▶️ The hive resumed on {sv['on_name']}" + (f": {sv['pause_reason']}" if sv["pause_reason"] else "")
+                    + ". Held messages to the chief of staff are answered now.")
+    if (last is None and not sv["away"]) or sv["paused"] or resumed:   # first sight on the primary, or the pause
+        told["switch:on"] = sv["on"]                                      # or resume message says where it runs
+    elif sv["on"] != last:
         told["switch:on"] = sv["on"]
         if sv["away"]:
             msgs.append(f"🔀 The hive moved to {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "")
@@ -319,11 +332,12 @@ def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
                         + (f" (its window resets {fb.when(now, sv['until'])})" if sv["until"] else "") + ".")
         else:
             msgs.append(f"🔙 The hive is back on {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "") + ".")
-    k = f"switch:failed:{sv['on']}:{int(sv['since'] or 0)}"
+    k = (f"switch:pausefailed:{int(sv['paused_since'] or 0)}" if sv["paused"]
+         else f"switch:failed:{sv['on']}:{int(sv['since'] or 0)}")
     if not sv["applied"] and k not in told:
         told[k] = now
-        msgs.append(f"⚠️ Moving the hive to {sv['on_name']} didn't fully apply: {sv['detail'][:300]}. It's retried every "
-                    "5 minutes; the Floor shows it.")
+        msgs.append(f"⚠️ {'Pausing the hive' if sv['paused'] else 'Moving the hive to ' + sv['on_name']} didn't fully "
+                    f"apply: {sv['detail'][:300]}. It's retried every 5 minutes; the Floor shows it.")
     return msgs
 
 
@@ -335,7 +349,8 @@ def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = N
     for a in view:
         users = ", ".join(a["used_by"]) or "its agents"
         news = []
-        resting = bool(sv and sv["away"] and a["id"] == sv["primary"])   # the hive moved off it: no limit news
+        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] == sv["primary"])))   # no limit news: the
+        # hive moved off it, or is paused (that message says why)
         if a["error"]:
             if f"{a['id']}:refused" not in told:
                 told[f"{a['id']}:refused"] = now

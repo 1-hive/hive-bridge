@@ -196,9 +196,49 @@ def paused_floor():
           "and the resume once each")
 
 
+def three_switched():
+    """On the third account: both earlier ones rest (no Fix items, 💤), the third is in use."""
+    accs = [reading("hive", 1.0, 1.0, over=True), reading("andy", 0.97, 0.6), reading("andy-personal-claude", 0.1, 0.2)]
+    sw = {"on": "andy-personal-claude", "primary": "hive", "fallback": "andy",
+          "order": ["hive", "andy", "andy-personal-claude"], "at": 95, "back_under": 90, "since": NOW - 600,
+          "reason": "Andy's Claude at 97% of its 5-hour limit", "until": NOW + 3600, "applied": True, "detail": ""}
+    sv = fb.switch_view(sw, accs, NOW)
+    assert sv["away"] and sv["resting"] == ["hive", "andy"], sv
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=accs, switch=sw)
+    needs = fb.needs(f, [], [], [])
+    assert needs == [], f"the hive moved off both: no Fix items ({needs})"
+    text = fb.status(f, [], needs)["text"]
+    assert text.count("💤") == 2 and "◀ in use" in text, text
+    assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "resting accounts aren't news"
+    assert "back to Hive's Claude or Andy's Claude when it has room" in sv["line"], sv["line"]
+    m = floor.watch_switch(sv, NOW, {"switch:on": "andy"})
+    assert len(m) == 1 and "it returns to Hive's Claude or Andy's Claude when one of them is under 90% again (room again by " in m[0], m
+    sv2 = fb.switch_view({**sw, "on": "andy"}, accs, NOW)
+    assert sv2["resting"] == ["hive"], "on the second: only the first rests"
+    assert fb.switch_view({k: v for k, v in sw.items() if k != "order"} | {"on": "andy"}, accs, NOW)["resting"] == ["hive"]
+    waiting = {"id": "andy-personal-claude", "name": "Andy's personal Claude", "used_by": [], "checked_at": NOW,
+               "unmeasured": "no token stored yet"}
+    view = fb.account_view(accs[:2] + [waiting], NOW)
+    assert view[2]["waiting"] and view[2]["level"] == "ok" and view[2]["summary"] == "not set up: no token stored yet"
+    f2 = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                  floor_up=[], now=NOW, accounts=accs[:2] + [waiting], switch={**sw, "on": "andy"})
+    assert not [n for n in fb.needs(f2, [], [], []) if "personal" in n["title"]], "not set up isn't a Fix item"
+    assert "⏳<b>Andy's personal Claude</b> not set up" in fb.status(f2, [], fb.needs(f2, [], [], []))["text"]
+    told = {}
+    assert not any("personal" in x for x in floor.watch_accounts(view, NOW, told, None)), "nothing to say yet"
+    assert "andy-personal-claude:waiting" in told
+    m = floor.watch_accounts(fb.account_view([accs[2]] , NOW), NOW, told, None)
+    assert len(m) == 1 and m[0].startswith("🔑 Andy-personal-claude's Claude is set up"), m
+    assert "andy-personal-claude:waiting" not in told
+    print("PASSED: three accounts: the ones before the account in use rest; one not set up waits quietly (⏳), "
+          "and the operators hear once when it is set up")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
     told_once()
     switched()
     paused_floor()
+    three_switched()

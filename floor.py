@@ -334,8 +334,9 @@ def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
         if sv["away"]:
             msgs.append(f"🔀 The hive moved to {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "")
                         + f". The chief of staff, reviewer.claude and the OpenClaw bots now use it; it returns to "
-                        f"{sv['primary_name']} when that is under {sv['back_under']:.0f}% again"
-                        + (f" (its window resets {fb.when(now, sv['until'])})" if sv["until"] else "") + ".")
+                        f"{sv['back_to']} when " + ("that is" if len(sv["resting"]) <= 1 else "one of them is")
+                        + f" under {sv['back_under']:.0f}% again"
+                        + (f" ({sv['back_when']}{fb.when(now, sv['until'])})" if sv["until"] else "") + ".")
         else:
             msgs.append(f"🔙 The hive is back on {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "") + ".")
     k = (f"switch:pausefailed:{int(sv['paused_since'] or 0)}" if sv["paused"]
@@ -355,8 +356,14 @@ def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = N
     for a in view:
         users = ", ".join(a["used_by"]) or "its agents"
         news = []
-        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] == sv["primary"])))   # no limit news: the
+        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] in sv["resting"])))   # no limit news: the
         # hive moved off it, or is paused (that message says why)
+        if a.get("waiting"):   # not set up yet: nothing to say until it is
+            told.setdefault(f"{a['id']}:waiting", now)
+            continue
+        if told.pop(f"{a['id']}:waiting", None) is not None:
+            news.append(f"🔑 {a['name']} is set up: the hive can run on it now (it reads "
+                        f"{a['summary'] or 'no windows yet'}).")
         if a["error"]:
             if f"{a['id']}:refused" not in told:
                 told[f"{a['id']}:refused"] = now
@@ -387,7 +394,7 @@ def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = N
                             "window.")
             msgs.append("\n".join(news))
     for k in [k for k, t in told.items() if isinstance(t, (int, float)) and now - t > 8 * 86400
-              and not k.endswith(":refused")]:
+              and not k.endswith((":refused", ":waiting"))]:
         told.pop(k)
     return msgs
 

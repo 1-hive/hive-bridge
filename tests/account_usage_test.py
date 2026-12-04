@@ -196,9 +196,34 @@ def paused_floor():
           "and the resume once each")
 
 
+def three_switched():
+    """On the third account: both earlier ones rest (no Fix items, 💤), the third is in use."""
+    accs = [reading("hive", 1.0, 1.0, over=True), reading("andy", 0.97, 0.6), reading("andy-personal-claude", 0.1, 0.2)]
+    sw = {"on": "andy-personal-claude", "primary": "hive", "fallback": "andy",
+          "order": ["hive", "andy", "andy-personal-claude"], "at": 95, "back_under": 90, "since": NOW - 600,
+          "reason": "Andy's Claude at 97% of its 5-hour limit", "until": NOW + 3600, "applied": True, "detail": ""}
+    sv = fb.switch_view(sw, accs, NOW)
+    assert sv["away"] and sv["resting"] == ["hive", "andy"], sv
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=accs, switch=sw)
+    needs = fb.needs(f, [], [], [])
+    assert needs == [], f"the hive moved off both: no Fix items ({needs})"
+    text = fb.status(f, [], needs)["text"]
+    assert text.count("💤") == 2 and "◀ in use" in text, text
+    assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "resting accounts aren't news"
+    assert "back to Hive's Claude or Andy's Claude when it has room" in sv["line"], sv["line"]
+    m = floor.watch_switch(sv, NOW, {"switch:on": "andy"})
+    assert len(m) == 1 and "it returns to Hive's Claude or Andy's Claude when that is under 90% again" in m[0], m
+    sv2 = fb.switch_view({**sw, "on": "andy"}, accs, NOW)
+    assert sv2["resting"] == ["hive"], "on the second: only the first rests"
+    assert fb.switch_view({k: v for k, v in sw.items() if k != "order"} | {"on": "andy"}, accs, NOW)["resting"] == ["hive"]
+    print("PASSED: three accounts: the ones before the account in use rest")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
     told_once()
     switched()
     paused_floor()
+    three_switched()

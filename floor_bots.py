@@ -836,13 +836,17 @@ def switch_view(sw: dict, raw: list[dict], now: float) -> dict | None:
         return None
     names = {a.get("id"): a.get("name") or a.get("id") for a in raw or [] if isinstance(a, dict)}
     away = sw["on"] != sw.get("primary")
+    order = [x for x in (sw.get("order") or [sw.get("primary"), sw.get("fallback")]) if x]
+    resting = order[:order.index(sw["on"])] if sw["on"] in order else [sw.get("primary")]   # the ones it moved off
     out = {"on": sw["on"], "on_name": names.get(sw["on"], sw["on"]), "primary": sw.get("primary"),
-           "primary_name": names.get(sw.get("primary"), sw.get("primary")), "away": away, "since": sw.get("since"),
+           "primary_name": names.get(sw.get("primary"), sw.get("primary")), "away": away, "resting": resting,
+           "back_to": " or ".join(names.get(x, x) for x in resting) or names.get(sw.get("primary"), sw.get("primary")),
+           "since": sw.get("since"),
            "reason": sw.get("reason"), "until": sw.get("until"), "applied": sw.get("applied", True),
            "detail": sw.get("detail") or "", "back_under": sw.get("back_under") or (sw.get("at") or 95) - 5}
     out["line"] = (f"The hive runs on {out['on_name']} since {time.strftime('%H:%M', time.gmtime(out['since'] or now))} UTC"
                    + (f" ({out['reason']})" if out["reason"] else "")
-                   + f"; back to {out['primary_name']} when it has room"
+                   + f"; back to {out['back_to']} when it has room"
                    + (f" (its window resets {when(now, out['until'])})" if out["until"] else "")) if away else \
         f"The hive runs on {out['on_name']}"
     out.update(paused=bool(sw.get("paused")), paused_since=sw.get("paused_since"), pause_reason=sw.get("pause_reason"),
@@ -872,7 +876,7 @@ def account_needs(view: list[dict], sw: dict | None = None) -> list[dict]:
     for a in view:
         if a["level"] == "ok":
             continue
-        if sw and (sw["paused"] or (sw["away"] and a["id"] == sw["primary"])) and not a["error"]:
+        if sw and (sw["paused"] or (sw["away"] and a["id"] in sw["resting"])) and not a["error"]:
             continue   # the hive moved off it, or is paused: its limit isn't something to fix
         users = ", ".join(a["used_by"]) or "its agents"
         if a["error"]:
@@ -926,7 +930,7 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
     if accs:   # how much of each model account's limits is used
         mark = {"bad": "🔴", "warn": "🟡"}
         sv = switch_view(f.switch, f.accounts, f.now)
-        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] == sv['primary']) else '💤'}"
+        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] in sv['resting']) else '💤'}"
                                          f"<b>{e(a['name'])}</b> {e(a['summary'])}"
                                          + (" ◀ in use" if sv and sv["away"] and not sv["paused"] and a["id"] == sv["on"] else "")
                                          for a in accs))

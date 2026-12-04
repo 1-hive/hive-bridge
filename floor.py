@@ -334,7 +334,7 @@ def watch_switch(sv: dict | None, now: float, told: dict) -> list[str]:
         if sv["away"]:
             msgs.append(f"🔀 The hive moved to {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "")
                         + f". The chief of staff, reviewer.claude and the OpenClaw bots now use it; it returns to "
-                        f"{sv['primary_name']} when that is under {sv['back_under']:.0f}% again"
+                        f"{sv['back_to']} when that is under {sv['back_under']:.0f}% again"
                         + (f" (its window resets {fb.when(now, sv['until'])})" if sv["until"] else "") + ".")
         else:
             msgs.append(f"🔙 The hive is back on {sv['on_name']}" + (f": {sv['reason']}" if sv["reason"] else "") + ".")
@@ -355,7 +355,7 @@ def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = N
     for a in view:
         users = ", ".join(a["used_by"]) or "its agents"
         news = []
-        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] == sv["primary"])))   # no limit news: the
+        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] in sv["resting"])))   # no limit news: the
         # hive moved off it, or is paused (that message says why)
         if a["error"]:
             if f"{a['id']}:refused" not in told:

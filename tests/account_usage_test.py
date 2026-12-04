@@ -213,11 +213,26 @@ def three_switched():
     assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "resting accounts aren't news"
     assert "back to Hive's Claude or Andy's Claude when it has room" in sv["line"], sv["line"]
     m = floor.watch_switch(sv, NOW, {"switch:on": "andy"})
-    assert len(m) == 1 and "it returns to Hive's Claude or Andy's Claude when that is under 90% again" in m[0], m
+    assert len(m) == 1 and "it returns to Hive's Claude or Andy's Claude when one of them is under 90% again (room again by " in m[0], m
     sv2 = fb.switch_view({**sw, "on": "andy"}, accs, NOW)
     assert sv2["resting"] == ["hive"], "on the second: only the first rests"
     assert fb.switch_view({k: v for k, v in sw.items() if k != "order"} | {"on": "andy"}, accs, NOW)["resting"] == ["hive"]
-    print("PASSED: three accounts: the ones before the account in use rest")
+    waiting = {"id": "andy-personal-claude", "name": "Andy's personal Claude", "used_by": [], "checked_at": NOW,
+               "unmeasured": "no token stored yet"}
+    view = fb.account_view(accs[:2] + [waiting], NOW)
+    assert view[2]["waiting"] and view[2]["level"] == "ok" and view[2]["summary"] == "not set up: no token stored yet"
+    f2 = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                  floor_up=[], now=NOW, accounts=accs[:2] + [waiting], switch={**sw, "on": "andy"})
+    assert not [n for n in fb.needs(f2, [], [], []) if "personal" in n["title"]], "not set up isn't a Fix item"
+    assert "⏳<b>Andy's personal Claude</b> not set up" in fb.status(f2, [], fb.needs(f2, [], [], []))["text"]
+    told = {}
+    assert not any("personal" in x for x in floor.watch_accounts(view, NOW, told, None)), "nothing to say yet"
+    assert "andy-personal-claude:waiting" in told
+    m = floor.watch_accounts(fb.account_view([accs[2]] , NOW), NOW, told, None)
+    assert len(m) == 1 and m[0].startswith("🔑 Andy-personal-claude's Claude is set up"), m
+    assert "andy-personal-claude:waiting" not in told
+    print("PASSED: three accounts: the ones before the account in use rest; one not set up waits quietly (⏳), "
+          "and the operators hear once when it is set up")
 
 
 if __name__ == "__main__":

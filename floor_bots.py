@@ -798,6 +798,11 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
     for a in raw or []:
         if not isinstance(a, dict) or not a.get("id"):
             continue
+        if a.get("unmeasured"):   # waits in the order: no token stored yet, or another provider's (not probed)
+            out.append({"id": a["id"], "name": a.get("name") or a["id"], "used_by": a.get("used_by") or [],
+                        "windows": [], "over": False, "error": None, "stale": False, "level": "ok", "waiting": True,
+                        "fix": a.get("fix"), "read_at": None, "summary": f"not set up: {a['unmeasured']}"})
+            continue
         read_at = a.get("read_at")
         stale = not read_at or now - read_at > USAGE_STALE
         wins = []
@@ -826,7 +831,7 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
             bits.append(f"no reading for {dur(now - read_at)}" if read_at else "no reading yet")
         out.append({"id": a["id"], "name": a.get("name") or a["id"], "used_by": a.get("used_by") or [],
                     "windows": wins, "over": over, "error": error, "stale": stale, "level": level,
-                    "fix": a.get("fix"), "read_at": read_at, "summary": " · ".join(bits)})
+                    "fix": a.get("fix"), "read_at": read_at, "summary": " · ".join(bits), "waiting": False})
     return out
 
 
@@ -844,10 +849,12 @@ def switch_view(sw: dict, raw: list[dict], now: float) -> dict | None:
            "since": sw.get("since"),
            "reason": sw.get("reason"), "until": sw.get("until"), "applied": sw.get("applied", True),
            "detail": sw.get("detail") or "", "back_under": sw.get("back_under") or (sw.get("at") or 95) - 5}
+    # when it can go back: the reset of the one it moved off, or of the first of several to have room again
+    out["back_when"] = ("its window resets " if len(resting) <= 1 else "room again by ") if out["until"] else ""
     out["line"] = (f"The hive runs on {out['on_name']} since {time.strftime('%H:%M', time.gmtime(out['since'] or now))} UTC"
                    + (f" ({out['reason']})" if out["reason"] else "")
                    + f"; back to {out['back_to']} when it has room"
-                   + (f" (its window resets {when(now, out['until'])})" if out["until"] else "")) if away else \
+                   + (f" ({out['back_when']}{when(now, out['until'])})" if out["until"] else "")) if away else \
         f"The hive runs on {out['on_name']}"
     out.update(paused=bool(sw.get("paused")), paused_since=sw.get("paused_since"), pause_reason=sw.get("pause_reason"),
                resume_at=sw.get("resume_at"))
@@ -930,7 +937,7 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
     if accs:   # how much of each model account's limits is used
         mark = {"bad": "🔴", "warn": "🟡"}
         sv = switch_view(f.switch, f.accounts, f.now)
-        lines.append("🔋 " + " │ ".join(f"{mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] in sv['resting']) else '💤'}"
+        lines.append("🔋 " + " │ ".join(f"{'⏳' if a.get('waiting') else mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] in sv['resting']) else '💤'}"
                                          f"<b>{e(a['name'])}</b> {e(a['summary'])}"
                                          + (" ◀ in use" if sv and sv["away"] and not sv["paused"] and a["id"] == sv["on"] else "")
                                          for a in accs))

@@ -569,6 +569,23 @@ def card_view(c: dict | None) -> dict | None:
             "recommend": c.get("recommend") or "", "if_silent": c.get("if_silent") or ""}
 
 
+def inbox_steps(i: dict) -> list[str]:
+    """What an operator does about an inbox item. A goal's approval, abandonment, acceptance and reopening are the
+    operator's alone (the policy admits them from no other class), so the chief of staff can't settle those: not even
+    withdraw a goal it proposed itself. Pointing there would leave the item up for good (stage4-stronger, 2026-12-06)."""
+    gid = i["id"]
+    if i["kind"] == "goal_proposed":
+        return [f"Approve it, or 🗑 Abandon it if it isn't wanted (e.g. replaced by another goal), on its card in "
+                f"Telegram; on the host: op approve {gid} / op abandon {gid} <reason>",
+                "Only you can: the chief of staff can't approve or drop a proposed goal, even its own"]
+    if i["kind"] == "goal_completed":
+        return [f"Accept (or Accept + merge) or Reopen it on its card in Telegram; on the host: op accept {gid}, "
+                f"op merge {gid}, op reopen {gid} <reason>"]
+    if i["kind"] == "goal_abandoned_open_tasks":
+        return [f"Tell the chief of staff in the Work group to cancel the open tasks of {gid}; this goes away when it has"]
+    return [f"Tell the chief of staff in the Work group what to do about {gid}; it records your decision and this goes away"]
+
+
 def needs(f: Facts, inbox: list[dict], cos_inbox: list[dict], roster: list[dict]) -> list[dict]:
     """What the humans should act on, by fixed rules."""
     out = []
@@ -576,8 +593,7 @@ def needs(f: Facts, inbox: list[dict], cos_inbox: list[dict], roster: list[dict]
         out.append({"group": "decide", "short": first_line(i.get("title") or i["kind"].replace("_", " "), 70),
                     "tone": "bad" if "escalation" in i["kind"] else "warn", "title": i.get("title") or i["kind"],
                     "text": i["kind"].replace("_", " ") + f" · {i['entity']} {i['id']}",
-                    "steps": [f"Tell the chief of staff in the Work group what to do about {i['id']}; it records "
-                              "your decision and this goes away"], "who": "operators"})
+                    "steps": inbox_steps(i), "who": "operators"})
     for i in cos_inbox:
         if i["kind"] != "task_blocked_unanswered_any":
             continue

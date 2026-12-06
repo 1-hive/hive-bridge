@@ -191,6 +191,15 @@ def load_samples() -> None:
             x.pop("last", None)
 
 
+def sample_time(line: str) -> float:
+    """A sample line's time; 0 for a line that isn't one (a write cut short), so the trim drops it rather than fail
+    on it every minute while the file grows (proto-hive 2026-12: one bad line stopped the trim from 11-22)."""
+    try:
+        return float(json.loads(line).get("t", 0))
+    except (ValueError, TypeError, AttributeError):
+        return 0
+
+
 def keep_log() -> None:
     """Note the Floor is up once a minute; keep two days of samples."""
     while True:
@@ -204,7 +213,7 @@ def keep_log() -> None:
                     f.write(json.dumps({"t": t, "up": 1}) + "\n")
             if SAMPLE_LOG.stat().st_size > 20_000_000 or int(t) % 3600 < 60:
                 since = t - 2 * fb.DAY
-                keep = [l for l in SAMPLE_LOG.read_text().splitlines() if json.loads(l).get("t", 0) >= since]
+                keep = [l for l in SAMPLE_LOG.read_text().splitlines() if sample_time(l) >= since]
                 tmp = SAMPLE_LOG.with_suffix(".tmp")
                 tmp.write_text("\n".join(keep) + "\n")
                 tmp.replace(SAMPLE_LOG)
@@ -990,6 +999,8 @@ class Handler(BaseHTTPRequestHandler):
                     return self.json(401, {"error": "not an operator of this hive"})
                 return self.send(204, b"", "text/plain", {"Set-Cookie": session_cookie(uid)})
             return self.send(404, b"not found", "text/plain")
+        except (BrokenPipeError, ConnectionResetError):
+            return   # the sender stopped waiting for the reply (a beacon is already taken by then): nothing to tell it
         except Exception as e:
             self.json(500, {"error": f"{type(e).__name__}: {e}"})
 

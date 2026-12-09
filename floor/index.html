@@ -171,6 +171,11 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 const CLASS = c => ({operator: "op", chief_of_staff: "cos", worker: "worker", reviewer: "reviewer"})[c] || "svc";
 const fmtLocal = iso => new Date(iso).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit", hour12: false});
 const fmtDay = iso => new Date(iso).toLocaleDateString([], {month: "short", day: "numeric"});
+// a goal's spend (the record's goal.spent, from results, reports and reviews that carry a cost): "1.2M tokens · $3.40";
+// "" when none was reported, so a hive whose agents don't report cost shows nothing rather than "0"
+const tok = n => { for (const [d, u] of [[1e9, "B"], [1e6, "M"], [1e3, "k"]]) if (n >= d || (d > 1e3 && Math.round(n / d * 10) >= 10)) return `${+(n / d).toFixed(1)}${u}`; return `${n}`; };
+const spendText = c => { const t = (c && c.tokens) || 0, u = (c && c.usd_micros) || 0;
+  return [t > 0 ? `${tok(t)} tokens` : "", u > 0 ? `$${(u / 1e6).toFixed(2)}` : ""].filter(Boolean).join(" · "); };
 const dur = s => { s = Math.max(0, Math.round(s)); if (s < 90) return `${s}s`; const m = Math.round(s/60); if (m < 90) return `${m}m`; const h = Math.floor(m/60); return h < 48 ? `${h}h ${m%60}m` : `${Math.floor(h/24)}d ${h%24}h`; };
 const api = async path => { const r = await fetch(path, {cache: "no-store"}); const j = await r.json(); if (!r.ok) throw new Error(j.error || r.status); return j; };
 
@@ -249,10 +254,15 @@ function lane(g, nowMs) {
       budget = `<div class="budget"><span>wall clock</span><div class="bar"><i class="${f > 1 ? "over" : f > .75 ? "hot" : ""}" style="width:${Math.min(100, f*100).toFixed(1)}%"></i></div><span>${dur(used)} of ${dur(wall)}</span></div>`;
     } else budget = `<div class="budget"><span>wall clock</span><div class="bar"><i style="width:0"></i></div><span>${dur(wall)} budget</span></div>`;
   }
+  const spent = spendText(g.spent), sp = g.spent || {};
+  if (spent) {   // against a token or dollar budget when the goal has one, else the total alone
+    const f = B.tokens ? (sp.tokens || 0) / B.tokens : B.usd_micros ? (sp.usd_micros || 0) / B.usd_micros : null;
+    budget += `<div class="budget"><span>spent</span><div class="bar">${f == null ? "" : `<i class="${f > 1 ? "over" : f > .75 ? "hot" : ""}" style="width:${Math.min(100, f*100).toFixed(1)}%"></i>`}</div><span>${esc(spent)}${f == null ? "" : ` of ${esc(spendText(B))}`}</span></div>`;
+  }
   const flags = g.escalation ? `<div class="flags"><span class="flag">escalated to ${esc(g.escalation.to)}: ${esc(g.escalation.reason || g.escalation.code)}</span></div>` : "";
   const tasks = Object.values(S.tasks).filter(t => (t.goal || null) === (g.id || null));
   if (["accepted", "abandoned"].includes(g.status))
-    return `<article class="lane done"><div class="lane-head"><div><div class="gid">${esc(g.id)}${tasks.length ? ` · ${tasks.length} task${tasks.length > 1 ? "s" : ""} closed` : ""}</div><div class="gtitle">${esc(g.title)}</div></div><span class="pill ${esc(g.status)}">${esc(g.status)}</span></div></article>`;
+    return `<article class="lane done"><div class="lane-head"><div><div class="gid">${esc(g.id)}${tasks.length ? ` · ${tasks.length} task${tasks.length > 1 ? "s" : ""} closed` : ""}${spent ? ` · spent ${esc(spent)}` : ""}</div><div class="gtitle">${esc(g.title)}</div></div><span class="pill ${esc(g.status)}">${esc(g.status)}</span></div></article>`;
   const cols = tasks.length ? `<div class="cols">${COLS.map(([k, name, sts]) => {
     let here = tasks.filter(t => sts.includes(t.status));
     if (k === "done") here = here.sort((a, b) => (b.status_since||0) - (a.status_since||0)).slice(0, 4);

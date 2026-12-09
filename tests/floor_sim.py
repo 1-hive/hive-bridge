@@ -287,6 +287,18 @@ def main():
                                                                  "at": now, "started": now}) == 403
         print("beacons: accepted from their own actors, refused otherwise")
 
+        # the Floor's heartbeat (README, "Liveness"): the record and its own server answer
+        hb_file = work / ".floor" / "heartbeat.json"
+        for _ in range(50):
+            hb = json.loads(hb_file.read_text()) if hb_file.is_file() else {}
+            if {"record", "http"} <= set(hb.get("steps") or {}):
+                break
+            time.sleep(0.2)
+        assert hb["process"] == "floor" and hb["hive"] == "proto-hive" and hb["pid"] == fl.pid, hb
+        assert hb["steps"]["record"]["consecutive_failures"] == 0 and hb["steps"]["record"]["last_ok"], hb
+        assert hb["steps"]["http"]["consecutive_failures"] == 0 and hb["steps"]["http"]["every_s"] == 30, hb
+        print("heartbeat: record and http ok")
+
         # from outside (Caddy adds X-Forwarded-For): no data without a session
         code, _ = get(fbase, "/api/bots", headers={"X-Forwarded-For": "1.2.3.4"})
         assert code == 401, code

@@ -38,6 +38,7 @@ import re
 import subprocess
 import threading
 import time
+import urllib.request
 from collections import Counter
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -49,6 +50,7 @@ from hiverecord.keys import SigningKey, verify
 
 import floor_bots as fb
 import hive_paths as hp
+import liveness as lv
 
 HERE = Path(__file__).resolve().parent
 PAGE = HERE / "floor" / "index.html"
@@ -58,6 +60,9 @@ ROUTE = WORK / ".route"
 CFG = hp.CONFIG_DIR
 FLOOR_DIR = Path(os.environ.get("FLOOR_STATE_DIR") or WORK / ".floor")   # its own samples of the beacons
 TG_DIR = WORK / ".telegram"
+# The Floor's heartbeat (README, "Liveness"), beside its samples: rewritten every HEARTBEAT_EVERY seconds.
+HEARTBEAT = lv.Heartbeat(FLOOR_DIR / "heartbeat.json", "floor", hp.HIVE_ID)
+HEARTBEAT_EVERY = 30
 
 client = Client(hp.HIVE_URL, hp.HIVE_ID,
                 SigningKey.from_file(os.environ.get("FLOOR_KEY_FILE", str(CFG / "floor.key"))))
@@ -173,12 +178,8 @@ def load_samples() -> None:
     if not SAMPLE_LOG.is_file():
         return
     since = time.time() - fb.DAY - 3600
-    for line in SAMPLE_LOG.read_text().splitlines():
-        try:
-            r = json.loads(line)
-        except ValueError:
-            continue
-        if r.get("t", 0) < since:
+    for r in lv.read_jsonl(SAMPLE_LOG):   # a line that isn't a sample is skipped (and counted in the heartbeat)
+        if not isinstance(r.get("t"), (int, float)) or r["t"] < since:
             continue
         if "up" in r:
             FLOOR_UP.append(r["t"])
@@ -217,8 +218,10 @@ def keep_log() -> None:
                 tmp = SAMPLE_LOG.with_suffix(".tmp")
                 tmp.write_text("\n".join(keep) + "\n")
                 tmp.replace(SAMPLE_LOG)
+            HEARTBEAT.ok("sample log", 60)
         except Exception as e:
             print(f"floor log: {e}", flush=True)
+            HEARTBEAT.fail("sample log", f"{type(e).__name__}: {e}", 60)
         time.sleep(60)
 
 
@@ -241,10 +244,7 @@ def load_alerted() -> None:
 
 def save_alerted() -> None:
     try:
-        FLOOR_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = ALERTED_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(ALERTED))
-        tmp.replace(ALERTED_FILE)
+        lv.write_json(ALERTED_FILE, ALERTED)
     except OSError as e:
         print(f"floor alerted: {e}", flush=True)
 
@@ -424,13 +424,38 @@ def account_watch() -> None:
                 say(m, everyone=m.startswith(EVERYONE))
                 print(f"floor usage alert: {m[:100]}", flush=True)
             if told != before:
-                FLOOR_DIR.mkdir(parents=True, exist_ok=True)
-                tmp = USAGE_TOLD_FILE.with_suffix(".tmp")
-                tmp.write_text(json.dumps(told))
-                tmp.replace(USAGE_TOLD_FILE)
+                lv.write_json(USAGE_TOLD_FILE, told)
+            HEARTBEAT.ok("accounts watch", 60)
         except Exception as e:
             print(f"floor usage watch: {e}", flush=True)
+            HEARTBEAT.fail("accounts watch", f"{type(e).__name__}: {e}", 60)
         time.sleep(60)
+
+
+def heartbeat_loop(port: int, bind: str) -> None:
+    """Every HEARTBEAT_EVERY seconds: is the record answering, does the Floor's own server answer (/healthz), then
+    the heartbeat file. A server stuck on its lock or a dead record shows as a failing step, not as a quiet board."""
+    host = ("127.0.0.1" if bind in ("", "0.0.0.0") else "[::1]" if bind == "::"
+            else f"[{bind}]" if ":" in bind else bind)
+    told = None
+    while True:
+        try:
+            client.health()
+            HEARTBEAT.ok("record", HEARTBEAT_EVERY)
+        except Exception as e:
+            HEARTBEAT.fail("record", f"{type(e).__name__}: {e}", HEARTBEAT_EVERY)
+        try:
+            with urllib.request.urlopen(f"http://{host}:{port}/healthz", timeout=20) as r:
+                if r.status != 200:
+                    raise RuntimeError(f"HTTP {r.status}")
+            HEARTBEAT.ok("http", HEARTBEAT_EVERY)
+        except Exception as e:
+            HEARTBEAT.fail("http", f"{type(e).__name__}: {e}", HEARTBEAT_EVERY)
+        err = HEARTBEAT.write()
+        if err != told:
+            print(f"floor heartbeat not written: {err}" if err else "floor heartbeat written again", flush=True)
+            told = err
+        time.sleep(HEARTBEAT_EVERY)
 
 
 def take_beacon(headers, raw: bytes) -> tuple[int, str]:
@@ -491,18 +516,14 @@ def dialogue() -> list[dict]:
         return []
     key = (st.st_size, st.st_mtime)
     if _dlg["key"] != key:
-        with f.open("rb") as h:
-            h.seek(max(0, st.st_size - 4_000_000))
-            lines = h.read().decode(errors="replace").splitlines()[1 if st.st_size > 4_000_000 else 0:]
         since = time.time() - fb.DAY - 2 * 3600
         rows = []
-        for line in lines:
+        for d in lv.read_jsonl(f, tail_bytes=4_000_000):
             try:
-                d = json.loads(line)
-            except ValueError:
+                if (fb.ts(d.get("at")) or 0) >= since:
+                    rows.append(d)
+            except (ValueError, TypeError, AttributeError):
                 continue
-            if (fb.ts(d.get("at")) or 0) >= since:
-                rows.append(d)
         _dlg.update(key=key, rows=rows)
     return _dlg["rows"]
 
@@ -510,12 +531,12 @@ def dialogue() -> list[dict]:
 def cos_turns() -> dict:
     """When the chief of staff was answering (the bridge's cos-turns.jsonl), and whether it is now."""
     out: dict = {"turns": [], "busy": None, "last": None}
-    try:
-        for line in (TG_DIR / "cos-turns.jsonl").read_text().splitlines()[-500:]:
-            r = json.loads(line)
-            out["turns"].append((r["start"], r["end"]))
-            out["last"] = r["end"]
-    except (OSError, ValueError, KeyError):
+    try:   # one bad line is skipped, not the turns after it
+        for r in lv.read_jsonl(TG_DIR / "cos-turns.jsonl", tail_bytes=200_000)[-500:]:
+            if isinstance(r.get("start"), (int, float)) and isinstance(r.get("end"), (int, float)):
+                out["turns"].append((r["start"], r["end"]))
+                out["last"] = r["end"]
+    except OSError:
         pass
     try:
         busy = json.loads((TG_DIR / "cos-now.json").read_text())
@@ -1061,6 +1082,7 @@ def main() -> None:
     fb.USAGE_WARN = int(os.environ.get("FLOOR_USAGE_WARN") or fb.USAGE_WARN)
     threading.Thread(target=keep_log, daemon=True).start()
     threading.Thread(target=account_watch, daemon=True).start()
+    threading.Thread(target=heartbeat_loop, args=(a.port, a.bind), daemon=True).start()
     print(f"{hp.HIVE_ID} Floor on http://{a.bind}:{a.port} (view: {CONF.get('view', 'goals')})", flush=True)
     ThreadingHTTPServer((a.bind, a.port), Handler).serve_forever()
 

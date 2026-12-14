@@ -33,6 +33,68 @@ Test: `tests/asking_is_approving_test.py`.
 
 `hive_paths.py` reads the same environment variables as [hive-runtime](https://github.com/1-hive/hive-runtime), with the same defaults (1-hive's layout): `HIVE_ID`, `HIVE_GATEWAY_PORT`, `HIVE_URL`, `HIVE_CONFIG_DIR` (`telegram-token`, `telegram.json`, `telegram-bridge.key`, `floor.key`), `HIVE_WORK_DIR` (the bridge's state in `.telegram/`, the chief of staff's follow-ups and workspace in `cos/`) and `HIVE_WORKSPACE_REPO`. The chat with the chief of staff is the command in `TELEGRAM_CHAT_CMD` (hive-runtime's `cos.sh chat`).
 
+## Liveness
+
+The bridge and the Floor each rewrite a **heartbeat file** (v0.5.61), atomically (temp file + rename), for a watchdog
+outside them: the bridge every pass of its main loop (about every 30 s, `--poll`, plus its steps), the Floor every 30 s.
+Silent outages it answers: a digest exception froze the bridge's loop for 38 hours (2026-11-20), one bad line failed
+the Floor's sample trim every minute for two weeks (2026-11-22 to 12-05), and nobody was told.
+
+| Process | File | 1-hive | proto-hive |
+|---|---|---|---|
+| `telegram-bridge.py` | `$HIVE_WORK_DIR/.telegram/heartbeat.json` (beside `state.json`) | `~/work/1hive/.telegram/heartbeat.json` | `/var/lib/hive/work/.telegram/heartbeat.json` |
+| `floor.py` | `$FLOOR_STATE_DIR/heartbeat.json` (default `$HIVE_WORK_DIR/.floor`) | `~/work/1hive/.floor/heartbeat.json` | `/var/lib/hive/floor/state/heartbeat.json` (folder 700, user hive-floor) |
+
+```json
+{
+ "schema": 1,
+ "process": "telegram-bridge",
+ "hive": "proto-hive",
+ "at": "2026-12-09T10:00:31Z",
+ "started_at": "2026-12-09T09:12:02Z",
+ "pid": 4242,
+ "version": "v0.5.61",
+ "steps": {
+  "inbox": {"last_ok": "2026-12-09T10:00:01Z", "last_error": null, "last_error_at": null,
+            "consecutive_failures": 0, "every_s": 60},
+  "auto-merge": {"last_ok": "2026-12-08T22:14:40Z", "last_error": "ValueError: Expecting value ... (telegram-bridge.py:812)",
+                 "last_error_at": "2026-12-09T10:00:02Z", "consecutive_failures": 707, "every_s": 60}
+ },
+ "digest": {"last_sent_at": "2026-12-09T08:00:04Z", "next_due_at": "2026-12-10T08:00:00Z", "retry_at": null},
+ "bad_lines": {"cos-turns.jsonl": 1}
+}
+```
+
+- Times are UTC ISO 8601 (`Z`), or `null` (never). `version` is `git describe --tags` of the checkout it runs from
+  (`v0.5.61`, or `v0.5.61-2-gabc1234` past the tag; `unknown` if git can't say). `pid` changes on a restart.
+- `steps`: one entry per step, from its first run. `consecutive_failures` > 0 means it is failing now; `last_error`
+  (with file and line) and `last_error_at` stay after it recovers. `every_s`: how often the process runs it (`null`
+  when it runs only when something happens). A step that isn't configured on a hive never appears.
+- **Bridge steps:** `telegram poll` (getUpdates, every `--poll`), `updates` (each message or tap, when one comes),
+  `digest` (once a day; see `digest`), every `--inbox-every` (60 s): `inbox`, `feed` (unless `--no-feed`), `origins`
+  and `status` (with group chats), `repo requests`, `auto-merge`, `floor alerts`, and with a chief of staff
+  (`--chat-cmd`) `cos pings`, `followups`, `trouble` (with `FLOOR_BOARD=bots`), `idle goals` (every 300 s); `chat`
+  (the chief of staff's chat thread: each message answered, and every minute when idle; a turn can take long);
+  `state` (only if `state.json` was unreadable at start: started afresh, the bad copy kept as `state.bad-<time>.json`;
+  `consecutive_failures` stays 1 until the next restart).
+- **Floor steps:** `record` (the gateway's `/v1/health`, 30 s), `http` (its own `/healthz`, 30 s), `sample log`
+  (60 s), `accounts watch` (60 s).
+- `digest` (bridge only): when the last digest went, when the next is due (the digest time after the last one; the
+  process start if none was ever sent), and `retry_at` while a failed one waits to be tried again. A digest missing
+  past `next_due_at` is the alarm (PLAN D15).
+- `bad_lines`: JSONL files whose last read skipped lines that aren't JSON objects (file name: count). A warning, not
+  an outage: the reader goes on past them.
+
+Suggested alarms: `at` older than 10 minutes (stuck or dead), a step with `consecutive_failures` ≥ 5, a step whose
+`last_ok` is older than 10 × `every_s`, now past `digest.next_due_at` + 30 minutes.
+
+**State files one bad line can't stop** (`liveness.py`). JSONL logs (`operator-words.jsonl`, `cos-turns.jsonl`, the
+dialogue log, the Floor's samples, the sweeper's log) are read past lines that aren't JSON objects, which are counted;
+the sweeper log's bad line used to fail every digest. JSON state (`state.json`, `origins.json`, `cos-limit.json`,
+`cos-now.json`, the Floor's `alerted.json` and `usage-told.json`) is written atomically. A `prs.json` that can't be
+read fails the auto-merge step (it used to merge nothing, quietly); one bad entry in it is skipped. A digest with the
+record unreachable is a failed step, tried again in 10 minutes. Test: `python3 tests/liveness_test.py`.
+
 ## Group chats
 
 Optional `HIVE_CONFIG_DIR/telegram-groups.json`. Without it, nothing changes for a private-chat hive.
@@ -74,6 +136,13 @@ Three sources, never mixed up, and every line from a fixed rule (`floor_bots.py`
 **Decision cards.** A worker's question file, or a chief-of-staff request with front matter `kind: decision`, can start with a card (`card.py`): a status line, "Before <action>:", and numbered questions each answerable in a word (`word: … / word: …`). The Floor shows the card under Decide; in the chat the question is its own reply, "❓ <task> needs a decision", with the question file attached, and one button per answer (`decision_buttons.py`). An operator's tap goes to the chief of staff, which records the answer. Tests: `python3 tests/decision_buttons_test.py`, `python3 tests/floor_cards_test.py`.
 
 **Questions already decided aren't asked (v0.5.47).** On a chat-started task, a worker's question waits 10 minutes (`HIVE_QUESTION_GRACE_MINUTES`; 0 posts at once). If the chief of staff answers it by then, the reply under the task's status message says so: "✅ <worker> asked on <task>; the chief of staff decided it", the card, its answer (from the answer file's `Answer:` line on), "The work goes on with that", the same buttons, and the answer file. A tap there is a second opinion: the chief of staff is told the worker already went on with its answer, and puts the work right if the operator chose otherwise. Unanswered after 10 minutes: the ❓ question as before. On the proto-hive the chief of staff answers most within two minutes (36 of 40 worker questions, 2026-11-04 to 18), and each still reached the humans as a question.
+
+**Spend per goal in the digest (v0.5.61).** Where the hive's agents report cost (hive-record Part II: a result, report or
+review with `ext.cost` {tokens, usd_micros}; the fold adds it to its goal's `spent`; hive-runtime v0.5.88), each goal in
+the digest says "💰 spent 1.2M tokens, $3.40 since the last digest; 5.6M tokens, $12.10 in all" (dollars only when
+reported; the first digest gives the total only). A goal with no cost reported shows nothing, so a hive that doesn't
+report cost yet sees no "0". Its budget reads in words ("budget 28 days wall clock"). The Floor's goals view shows
+the total on each goal's lane, against a token or dollar budget when the goal has one. Test: `tests/goal_runs_on_test.py`.
 
 **A long digest goes in parts (v0.5.53).** A digest over Telegram's 4096 characters is sent as several messages, split between lines, each after the first marked "part k of n". Only a failed first part means the digest wasn't sent and is tried again in 10 minutes; a later part that fails is logged, so the parts already out are never sent again. On the proto-hive (2026-11-25 08:00 to 11-26) the digest was too long, and Telegram refused it every 10 minutes for 31 hours. Test: `tests/goal_runs_on_test.py`.
 

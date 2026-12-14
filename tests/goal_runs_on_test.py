@@ -159,6 +159,54 @@ def test_digest(b, tmp: Path, ws: Path) -> None:
     assert st["log_shown"] == {"stage2-learn": 13}, st["log_shown"]
 
 
+def test_digest_spend(b) -> None:
+    """Spend per goal (hive-record Part II: results, reports and reviews carry ext.cost; the fold sums it into the
+    goal's spent): tokens, and dollars when reported, since the last digest and in all. A goal without cost data (a
+    hive whose agents don't report it yet; spent stays {usd_micros: 0, tokens: 0}) shows nothing, not "0"."""
+    clock = [1_794_000_000.0]
+    b.time.time = lambda: clock[0]
+    state = {"goals": {"g-cost": {"id": "g-cost", "title": "With cost", "status": "active", "escalation": None,
+                                  "proposed_at": "2026-12-01T00:00:00Z", "budget": {"wall_clock_seconds": 2419200},
+                                  "spent": {"usd_micros": 12_100_000, "tokens": 5_600_000}},
+                       "g-tok": {"id": "g-tok", "title": "Tokens only", "status": "active", "escalation": None,
+                                 "proposed_at": "2026-12-02T00:00:00Z", "spent": {"usd_micros": 0, "tokens": 950_000}},
+                       "g-none": {"id": "g-none", "title": "No cost", "status": "active", "escalation": None,
+                                  "proposed_at": "2026-12-03T00:00:00Z", "budget": {"wall_clock_seconds": 3600 * 30},
+                                  "spent": {"usd_micros": 0, "tokens": 0}}},
+             "tasks": {"t1": {"id": "t1", "goal": "g-cost", "status": "in_review"},
+                       "t2": {"id": "t2", "goal": "g-cost", "status": "in_progress"},
+                       "t3": {"id": "t3", "goal": "g-none", "status": "in_progress"},
+                       "t4": {"id": "t4", "goal": "g-tok", "status": "in_progress"}}}
+
+    def ev(pos, typ, task, cost=None):
+        return {"position": pos, "type": typ, "task": task, "data": {"ext": {"cost": cost}} if cost else {}}
+    events = [ev(201, "task.result_posted", "t1", {"tokens": 1_000_000, "usd_micros": 3_000_000}),
+              ev(202, "review.recorded", "t1", {"tokens": 200_000, "usd_micros": 400_000, "wall_clock_seconds": 60}),
+              ev(203, "task.reported", "t2", {"tokens": 1}),
+              ev(204, "task.blocked", "t2", {"tokens": 999}),          # not a cost event: not counted
+              ev(205, "task.result_posted", "t3")]                     # no cost reported
+    b.hive = lambda *a: (True, json.dumps(state)) if a[0] == "state" else (True, "\n".join(map(json.dumps, events)))
+    b.goal_log = lambda gid: []
+    sent = []
+    b.tg = lambda method, **p: sent.append(p["text"]) or {}
+    st = {"digest_pos": 200, "digest_at": clock[0] - 86400}
+    b.send_digest(st)
+    text = sent[-1]
+    part = lambda gid: text.split(f"(<code>{gid}</code>)")[1].split("\n\n")[0]   # noqa: E731
+    assert "💰 spent 1.2M tokens, $3.40 since the last digest; 5.6M tokens, $12.10 in all" in part("g-cost"), part("g-cost")
+    assert "budget 28 days wall clock" in part("g-cost"), part("g-cost")
+    assert "💰 spent nothing since the last digest; 950k tokens in all" in part("g-tok"), part("g-tok")
+    assert "💰" not in part("g-none") and "spent" not in part("g-none") and "0 tokens" not in part("g-none"), part("g-none")
+    assert "budget 30 h wall clock" in part("g-none") and "{" not in part("g-none"), part("g-none")
+    # the first digest (no digest yet): the total only
+    sent.clear()
+    b.send_digest({})
+    assert "💰 spent 5.6M tokens, $12.10 in all" in sent[-1] and "since the last digest;" not in sent[-1], sent[-1]
+    assert b.spend_text({"tokens": 999_999}) == "1M tokens" and b.spend_text({"tokens": 999}) == "999 tokens"
+    assert b.spend_text(None) == "" and b.spend_text({"tokens": True, "usd_micros": -5}) == ""
+    assert b.spend_text({"usd_micros": 1_234_567_890}) == "$1,234.57"
+
+
 def test_long_digest(b) -> None:
     """Over Telegram's 4096 characters the digest goes in parts, split between lines (proto-hive, 2026-11-25: refused
     every 10 minutes for 31 h); only a failed first part means "try again"."""
@@ -299,6 +347,7 @@ def main():
     test_idle_wake(b)
     test_digest(b, tmp, ws)
     test_long_digest(b)
+    test_digest_spend(b)
     test_questions(b)
     test_decided_tap()
     print("ok")

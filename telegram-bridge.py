@@ -88,6 +88,7 @@ from pathlib import Path
 import card
 import hive_paths as hp
 import decision_buttons as db
+import liveness as lv
 
 CFG = hp.CONFIG_DIR
 STATE = hp.WORK_DIR / ".telegram" / "state.json"
@@ -136,6 +137,8 @@ BOT_NAMES = {b.get("username", "").lower(): b for b in GROUPS.get("bots", []) if
 THREAD_KEEP = 15        # recent messages per group chat, kept as context for the chief of staff
 ME: dict = {}           # the bridge's own bot (getMe), for mention mode
 DIALOGUE = STATE.parent / "dialogue.jsonl"   # every message the bridge sees, for the record later (R7)
+# The bridge's heartbeat (README, "Liveness"): rewritten every pass of the main loop, for a watchdog outside it.
+HEARTBEAT = lv.Heartbeat(STATE.parent / "heartbeat.json", "telegram-bridge", hp.HIVE_ID)
 ENV = hp.tool_env(CFG / "telegram-bridge.key", "telegram")
 
 
@@ -203,18 +206,31 @@ def hive(*args: str) -> tuple[bool, str]:
 
 
 def load_state() -> dict:
+    fresh = {"offset": 0, "notified": [], "pending_reason": {}}
     try:
-        return json.loads(STATE.read_text())
-    except (OSError, ValueError):
-        return {"offset": 0, "notified": [], "pending_reason": {}}
+        st = json.loads(STATE.read_text())
+    except FileNotFoundError:
+        return fresh
+    except (OSError, ValueError) as e:
+        # Unreadable: start afresh, but keep the bad copy to look at, and say so (the heartbeat's step "state").
+        bad = STATE.with_name(f"state.bad-{time.strftime('%Y%m%dT%H%M%S')}.json")
+        try:
+            STATE.replace(bad)
+        except OSError:
+            pass
+        log(f"state.json unreadable ({type(e).__name__}: {e}); started afresh, the old one kept as {bad.name}")
+        HEARTBEAT.fail("state", f"state.json unreadable, started afresh (kept as {bad.name}): {e}")
+        return fresh
+    if not isinstance(st, dict):
+        return fresh
+    for k, v in fresh.items():
+        st.setdefault(k, v)
+    return st
 
 
 def save_state(st: dict) -> None:
-    STATE.parent.mkdir(parents=True, exist_ok=True)
     st["notified"] = st["notified"][-500:]
-    tmp = STATE.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st))
-    tmp.replace(STATE)
+    lv.write_json(STATE, st)
 
 
 INPUTS_BLOCK = re.compile(r"^```hive-inputs[ \t]*\n(.*?)^```[ \t]*$", re.M | re.S)
@@ -579,12 +595,11 @@ def said(quote: str, now: float | None = None) -> dict | None:
         return None
     since, found = (now or time.time()) - REQUEST_DAYS * 86400, None
     try:
-        lines = OPERATOR_WORDS.read_text().splitlines()
+        rows = lv.read_jsonl(OPERATOR_WORDS)
     except OSError:
         return None
-    for line in lines:
+    for e in rows:
         try:
-            e = json.loads(line)
             at = dt.datetime.fromisoformat(e["at"]).timestamp()
         except (ValueError, KeyError, TypeError):
             continue
@@ -806,8 +821,11 @@ def auto_merge_prs(st: dict) -> None:
         return
     try:
         prs = json.loads(PRS.read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return
+    # prs.json unreadable raises: the step fails, and shows in the heartbeat, rather than merging nothing quietly.
+    # An entry that isn't a pull request is skipped, so one can't stop the others.
+    prs = {k: v for k, v in prs.items() if isinstance(v, dict) and isinstance(v.get("at") or 0, (int, float))}
     done, tried, now, ran = st.setdefault("prs_merged", {}), st.setdefault("auto_merge", {}), time.time(), 0
     for k, pr in sorted(prs.items(), key=lambda kv: kv[1].get("at") or 0):
         home = PR_HOME.search(pr.get("url") or "")
@@ -1023,11 +1041,17 @@ def next_digest(after: float) -> dt.datetime:
 
 
 def sweeps_since(t: float) -> tuple[int, int] | None:
-    """Task folders the sweeper removed since time t (tools/sweeper.py): (count, bytes)."""
-    f = hp.WORK_DIR / ".sweeper" / "log.jsonl"
-    rows = [json.loads(l) for l in f.read_text().splitlines()] if f.exists() else []
-    rows = [r for r in rows if dt.datetime.fromisoformat(r["at"].replace("Z", "+00:00")).timestamp() > t]
-    return (len(rows), sum(r["bytes"] for r in rows)) if rows else None
+    """Task folders the sweeper removed since time t (tools/sweeper.py): (count, bytes). A line that isn't a sweep
+    is skipped: one would fail every digest (as one bad line failed the Floor's sample trim for two weeks)."""
+    n = size = 0
+    for r in lv.read_jsonl(hp.WORK_DIR / ".sweeper" / "log.jsonl"):
+        try:
+            at = dt.datetime.fromisoformat(str(r["at"]).replace("Z", "+00:00"))
+            if (at if at.tzinfo else at.astimezone()).timestamp() > t:
+                n, size = n + 1, size + int(r.get("bytes") or 0)
+        except (KeyError, ValueError, TypeError):
+            continue
+    return (n, size) if n else None
 
 
 WORKSPACE = hp.WORKSPACE_REPO
@@ -1087,6 +1111,58 @@ def goal_log(gid: str) -> list[str]:
     return [x.strip() for x in body.splitlines() if LOG_LINE.match(x.strip())]
 
 
+COST_EVENTS = ("task.reported", "task.result_posted", "review.recorded")   # hive-record Part II: ext.cost, add_cost
+
+
+def num(v) -> int:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else 0
+
+
+def tokens_text(n: int) -> str:
+    for size, unit in ((1e9, "B"), (1e6, "M"), (1e3, "k")):
+        if n >= size or (size > 1e3 and round(n / size, 1) >= 1):   # 999,999 is "1M", not "1000k"; 999 is "999"
+            return f"{n / size:.1f}".removesuffix(".0") + unit
+    return str(n)
+
+
+def spend_text(c: dict | None) -> str:
+    """"1.2M tokens, $3.40" for a cost {tokens, usd_micros}; "" when it has neither (no cost reported: not "0")."""
+    c = c if isinstance(c, dict) else {}
+    tokens, usd = num(c.get("tokens")), num(c.get("usd_micros"))
+    return ", ".join(x for x in (f"{tokens_text(tokens)} tokens" if tokens else "",
+                                 f"${usd / 1e6:,.2f}" if usd else "") if x)
+
+
+def spent_by_goal(events: list[dict], tasks: dict) -> dict:
+    """The cost reported in these events (results, reports and reviews carrying ext.cost), summed per goal, as the
+    record's fold adds it to each goal's spent."""
+    out: dict = {}
+    for e in events:
+        if e.get("type") not in COST_EVENTS:
+            continue
+        cost = (((e.get("data") or {}).get("ext") or {}).get("cost")) if isinstance(e.get("data"), dict) else None
+        goal = (tasks.get(e.get("task") or "") or {}).get("goal") or e.get("goal")
+        if not isinstance(cost, dict) or not goal:
+            continue
+        g = out.setdefault(goal, {"tokens": 0, "usd_micros": 0})
+        for k in g:
+            g[k] += num(cost.get(k))
+    return out
+
+
+def budget_text(b: dict) -> str:
+    """A goal's budget in words: "28 days wall clock, 5M tokens, $50.00"."""
+    parts = []
+    wall = num(b.get("wall_clock_seconds"))
+    if wall:
+        parts.append(f"{wall / 86400:g} days wall clock" if wall >= 2 * 86400 else f"{wall / 3600:g} h wall clock")
+    if num(b.get("tokens")):
+        parts.append(f"{tokens_text(b['tokens'])} tokens")
+    if num(b.get("usd_micros")):
+        parts.append(f"${b['usd_micros'] / 1e6:,.2f}")
+    return ", ".join(parts) or json.dumps(b)
+
+
 def digest_text(st: dict) -> tuple[str, int] | None:
     """The digest, deterministic from the record: (text, head position)."""
     ok, out = hive("state")
@@ -1100,6 +1176,7 @@ def digest_text(st: dict) -> tuple[str, int] | None:
     # The first digest lists only goals in progress, not every goal since the hive began.
     changed = {e.get("goal") or (state["tasks"].get(e.get("task") or "") or {}).get("goal")
                for e in events} if "digest_pos" in st else set()
+    spent_new = spent_by_goal(events, state.get("tasks") or {})
     tasks_by_goal: dict = {}
     for t in state.get("tasks", {}).values():
         tasks_by_goal.setdefault(t.get("goal"), []).append(t)
@@ -1139,7 +1216,12 @@ def digest_text(st: dict) -> tuple[str, int] | None:
                 if len(new) > LOG_SHOWN:
                     line += f"\n  … and {len(new) - LOG_SHOWN} more in the goal log"
         if g.get("budget"):
-            line += f"\n  budget {g['budget']}, spent {g.get('spent')}"
+            line += f"\n  budget {esc(budget_text(g['budget']))}"
+        total = spend_text(g.get("spent"))
+        if total:   # a hive whose agents report no cost yet: nothing, not "0 tokens"
+            new = spend_text(spent_new.get(g["id"]))
+            line += f"\n  💰 spent {new or 'nothing'} since the last digest; {total} in all" if "digest_pos" in st \
+                else f"\n  💰 spent {total} in all"
         lines.append(line)
     if not shown:
         lines.append("\nNo goals in progress, and none changed.")
@@ -1161,17 +1243,30 @@ def digest_text(st: dict) -> tuple[str, int] | None:
 DIGEST_RETRY_S = 600
 
 
-def step(name: str, fn, *args) -> bool:
+def step(name: str, fn, *args, every: float | None = None) -> bool:
     """One step of the main loop, on its own: an error is logged with where it happened, and the other steps still
     run. On 2026-11-20 a digest that couldn't be built raised before everything else in the loop, every 10 seconds
-    for 38 hours: no cards, no pings to the chief of staff, no messages read."""
+    for 38 hours: no cards, no pings to the chief of staff, no messages read. Each outcome goes into the heartbeat
+    (`every`: how often the loop runs the step, for a watchdog)."""
     try:
         fn(*args)
+        HEARTBEAT.ok(name, every)
         return True
     except Exception as e:
         where = traceback.extract_tb(e.__traceback__)[-1]
+        msg = f"{type(e).__name__}: {e} ({Path(where.filename).name}:{where.lineno})"
         log(f"error in {name} ({Path(where.filename).name}:{where.lineno}): {type(e).__name__}: {e}")
+        HEARTBEAT.fail(name, msg, every)
         return False
+
+
+def write_heartbeat(st: dict, digest_retry: float = 0.0) -> str | None:
+    """The heartbeat file (README, "Liveness"), with when the last digest went and when the next is due: a digest
+    missing past next_due_at is an alarm (PLAN D15). Returns the error if the file couldn't be written."""
+    last = st.get("digest_at")
+    due = next_digest(last).timestamp() if last else HEARTBEAT.started
+    return HEARTBEAT.write(digest={"last_sent_at": lv.iso(last), "next_due_at": lv.iso(due),
+                                   "retry_at": lv.iso(digest_retry) if digest_retry > time.time() else None})
 
 
 TG_MAX = 4000   # Telegram's limit is 4096 characters per message (counted after the HTML), with room for a part mark
@@ -1206,9 +1301,8 @@ def message_parts(text: str, limit: int = TG_MAX) -> list[str]:
 
 def send_digest(st: dict) -> None:
     d = digest_text(st)
-    if d is None:
-        log("digest: record unreachable")
-        return
+    if d is None:   # a failure, so it shows in the heartbeat and is tried again in 10 minutes
+        raise RuntimeError("record unreachable (hive state failed)")
     text, head = d
     # A digest longer than one message goes in parts (from 2026-11-25 08:00 proto-hive's was over 4096 characters
     # and Telegram refused it every 10 minutes for 31 h). Only the first part's failure means "not sent, try again":
@@ -2524,9 +2618,7 @@ def load_origins() -> dict:
 
 
 def save_origins(o: dict) -> None:
-    tmp = ORIGINS.with_suffix(".tmp")
-    tmp.write_text(json.dumps(o))
-    tmp.replace(ORIGINS)
+    lv.write_json(ORIGINS, o)
 
 
 def take_task_lines(reply: str, origin: dict | None) -> str:
@@ -2890,7 +2982,7 @@ def cos_turn(phase: str, started: float, chat, human: bool) -> None:
     try:
         now_f = STATE.parent / "cos-now.json"
         if phase == "start":
-            now_f.write_text(json.dumps({"since": started, "chat": chat, "human": human}))
+            lv.write_json(now_f, {"since": started, "chat": chat, "human": human})
             return
         now_f.unlink(missing_ok=True)
         with (STATE.parent / "cos-turns.jsonl").open("a") as f:
@@ -2946,7 +3038,7 @@ def cos_limit() -> dict:
 def save_cos_limit(lim: dict) -> None:
     try:
         if lim:
-            COS_LIMIT.write_text(json.dumps(lim))
+            lv.write_json(COS_LIMIT, lim)
         else:
             COS_LIMIT.unlink(missing_ok=True)
     except OSError as e:
@@ -3074,8 +3166,10 @@ def chat_worker() -> None:
             item = None
         try:
             chat_step(item)
+            HEARTBEAT.ok("chat")
         except Exception as e:   # keep the worker up
             log(f"chat: {e}")
+            HEARTBEAT.fail("chat", f"{type(e).__name__}: {e}")
         if item is not None:
             CHAT.task_done()
 
@@ -3105,41 +3199,57 @@ def main() -> None:
     set_menu_button()
     log("bridge up")
     next_inbox = next_idle = digest_retry = 0.0
+    hb_error = None
     while True:
+        # The heartbeat, every pass (README, "Liveness"): a watchdog alarms when it goes stale or a step keeps failing.
+        err = write_heartbeat(st, digest_retry)
+        if err != hb_error:
+            log(f"heartbeat not written: {err}" if err else "heartbeat written again")
+            hb_error = err
         try:
             # The first run sends one now; afterwards, at each digest time. One that fails is tried again in 10 min.
             if time.time() >= max(next_digest(st.get("digest_at", 0)).timestamp(), digest_retry):
                 if not step("digest", send_digest, st):
                     digest_retry = time.time() + DIGEST_RETRY_S
             if time.time() >= next_inbox:
-                step("inbox", push_inbox, st)
+                step("inbox", push_inbox, st, every=a.inbox_every)
                 if not a.no_feed:
-                    step("feed", push_feed, st)
+                    step("feed", push_feed, st, every=a.inbox_every)
                 if CHATS:
-                    step("origins", push_origins, st)
-                    step("status", push_status, st)
-                step("repo requests", push_repo_requests, st)
-                step("auto-merge", auto_merge_prs, st)
-                step("floor alerts", relay_floor_alerts, st)
+                    step("origins", push_origins, st, every=a.inbox_every)
+                    step("status", push_status, st, every=a.inbox_every)
+                step("repo requests", push_repo_requests, st, every=a.inbox_every)
+                step("auto-merge", auto_merge_prs, st, every=a.inbox_every)
+                step("floor alerts", relay_floor_alerts, st, every=a.inbox_every)
                 if a.chat_cmd:
-                    step("cos pings", ping_cos, st, a.chat_cmd)
-                    step("followups", check_followups, a.chat_cmd)
+                    step("cos pings", ping_cos, st, a.chat_cmd, every=a.inbox_every)
+                    step("followups", check_followups, a.chat_cmd, every=a.inbox_every)
                     if time.time() >= next_idle:
-                        step("idle goals", ping_cos_idle, st, a.chat_cmd)
+                        step("idle goals", ping_cos_idle, st, a.chat_cmd, every=IDLE_CHECK_S)
                         next_idle = time.time() + IDLE_CHECK_S
                     if BOARD_BOTS:
-                        step("trouble", ping_cos_trouble, st, a.chat_cmd)
+                        step("trouble", ping_cos_trouble, st, a.chat_cmd, every=a.inbox_every)
                 next_inbox = time.time() + a.inbox_every
-            for u in tg("getUpdates", offset=st["offset"], timeout=a.poll, allowed_updates=["message", "callback_query"]):
+            try:
+                updates = tg("getUpdates", offset=st["offset"], timeout=a.poll, allowed_updates=["message", "callback_query"])
+            except Exception as e:
+                HEARTBEAT.fail("telegram poll", f"{type(e).__name__}: {e}", a.poll)
+                raise
+            HEARTBEAT.ok("telegram poll", a.poll)
+            for u in updates:   # each message or tap on its own: one that raises doesn't hold up the rest
                 st["offset"] = u["update_id"] + 1
                 save_state(st)
-                if "callback_query" in u:
-                    on_callback(u["callback_query"], st)
-                elif "message" in u:
-                    on_message(u["message"], st, a.chat_cmd)
+                step("updates", handle_update, u, st, a.chat_cmd)
         except Exception as e:   # keep the bridge up through network or record errors
             log(f"error: {e}")
             time.sleep(10)
+
+
+def handle_update(u: dict, st: dict, chat_cmd: str | None) -> None:
+    if "callback_query" in u:
+        on_callback(u["callback_query"], st)
+    elif "message" in u:
+        on_message(u["message"], st, chat_cmd)
 
 
 if __name__ == "__main__":

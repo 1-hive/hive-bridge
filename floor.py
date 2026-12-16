@@ -365,7 +365,7 @@ def watch_accounts(view: list[dict], now: float, told: dict, sv: dict | None = N
     for a in view:
         users = ", ".join(a["used_by"]) or "its agents"
         news = []
-        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] in sv["resting"])))   # no limit news: the
+        resting = bool(sv and (sv["paused"] or (sv["away"] and a["id"] in sv["resting"]) or a["id"] in sv["idle"]))   # no limit news: the
         # hive moved off it, or is paused (that message says why)
         if a.get("waiting"):   # not set up yet: nothing to say until it is
             told.setdefault(f"{a['id']}:waiting", now)

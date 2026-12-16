@@ -797,12 +797,61 @@ REFUSED = re.compile(r"\b401\b|revoked|expired|not logged in|authenticat|invalid
 
 
 def when(now: float, t: float | None) -> str:
-    """A reset time: "20:10 UTC (in 1h 05m)" within a day, else "Fri 14:00 UTC"."""
+    """A reset time: "20:10 UTC (in 1h 05m)" within a day, else "Fri 18 Dec 14:00 UTC"."""
     if not t:
         return "?"
     if t - now < 86400:
         return time.strftime("%H:%M UTC", time.gmtime(t)) + f" (in {dur(t - now)})"
-    return time.strftime("%a %H:%M UTC", time.gmtime(t))
+    return time.strftime("%a %d %b %H:%M UTC", time.gmtime(t))
+
+
+# --- OpenAI (ChatGPT) logins: the Codex reviewers' usage, from their beacons ---------------------------------------
+# hive-runtime's reviewer runner (v0.5.91) asks its Codex app-server for its login's rate limits every 10 minutes and
+# puts them in its beacon as "usage". Reviewers on the same ChatGPT account (same plan, same window resets) are one
+# account here, used by all of them.
+GPT_WINDOWS = {300: "five_hour", 10080: "seven_day"}
+
+
+def beacon_accounts(beacons: dict, now: float) -> list[dict]:
+    """The Codex reviewers' ChatGPT logins as accounts in claude-usage.py's shape (provider "openai")."""
+    groups: dict = {}
+    for actor, b in sorted((beacons or {}).items()):
+        u = ((b or {}).get("body") or {}).get("usage")
+        if not isinstance(u, dict):
+            continue
+        wins = {}
+        for w in u.get("windows") or []:
+            if not isinstance(w, dict) or not isinstance(w.get("used"), (int, float)):
+                continue
+            k = GPT_WINDOWS.get(w.get("mins"), f"{w.get('mins')}_min")
+            full = w["used"] >= 100 or bool(u.get("spend_control")) or (
+                u.get("reached") and k == ("five_hour" if u["reached"] == "primary" else
+                                           "seven_day" if u["reached"] == "secondary" else None))
+            wins[k] = {"utilization": w["used"] / 100, "resets_at": w.get("resets_at"),
+                       "status": "rejected" if full else "allowed"}
+        week = (wins.get("seven_day") or {}).get("resets_at")
+        key = (u.get("plan"), round(week / 600)) if week and not u.get("error") else ("one", actor)
+        g = groups.setdefault(key, {"actors": [], "u": u, "wins": wins})
+        g["actors"].append(actor)
+        if (u.get("read_at") or 0) > (g["u"].get("read_at") or 0):
+            g["u"], g["wins"] = u, wins
+    out = []
+    for (_, _), g in groups.items():
+        u, names = g["u"], [a.split(".", 1)[-1].capitalize() for a in g["actors"]]
+        cr = u.get("credits") or {}
+        note = ("spend limit reached" if u.get("spend_control") else "credits unlimited" if cr.get("unlimited") else f"credits {cr['balance']}" if cr.get("balance") else
+                "no credits" if cr.get("has") is False and g["wins"] and any(
+                    w["status"] == "rejected" for w in g["wins"].values()) else None)
+        out.append({"id": "openai:" + "+".join(g["actors"]), "provider": "openai",
+                    "name": f"GPT ({', '.join(names)})", "used_by": g["actors"],
+                    "windows": g["wins"], "read_at": u.get("read_at"), "error": u.get("error"),
+                    "using_overage": False, "note": note,
+                    "fix": "On pop-os: sudo bash ~/codex-relogin.sh <reviewer> (each its own login)",
+                    "steps": ["The dispatcher moves their reviews to the next reviewer that can run (reviewer.claude) "
+                              "until the window resets",
+                              "To bring them back sooner: credits for that ChatGPT workspace, or sign them in to another "
+                              "account (on pop-os: sudo bash ~/codex-relogin.sh <reviewer>)"]})
+    return out
 
 
 def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[dict]:
@@ -825,8 +874,9 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
         for k, w in (a.get("windows") or {}).items():
             u = (w or {}).get("utilization")
             if isinstance(u, (int, float)):
+                rs = when(now, w.get("resets_at"))
                 wins.append({"key": k, "name": WINDOW_NAMES.get(k, k.replace("_", " ")), "used": int(round(u * 100)),
-                             "resets_at": w.get("resets_at"), "resets": when(now, w.get("resets_at")),
+                             "resets_at": w.get("resets_at"), "resets": rs, "resets_short": rs.replace(" UTC", ""),
                              "full": w.get("status") == "rejected" or u >= 1})
         over = bool(a.get("using_overage")) and not stale
         err = a.get("error") or None
@@ -838,7 +888,8 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
             level = "warn"
         else:
             level = "ok"
-        bits = [f"{w['name']} {w['used']}%" for w in wins] + (["on extra usage"] if over else [])
+        bits = [f"{w['name']} {w['used']}%" for w in wins] + (["on extra usage"] if over else []) \
+            + ([a["note"]] if a.get("note") else [])
         if error:
             bits.insert(0, f"login refused: {error}")
         if hitch:
@@ -847,7 +898,8 @@ def account_view(raw: list[dict], now: float, warn: int | None = None) -> list[d
             bits.append(f"no reading for {dur(now - read_at)}" if read_at else "no reading yet")
         out.append({"id": a["id"], "name": a.get("name") or a["id"], "used_by": a.get("used_by") or [],
                     "windows": wins, "over": over, "error": error, "stale": stale, "level": level,
-                    "fix": a.get("fix"), "read_at": read_at, "summary": " · ".join(bits), "waiting": False})
+                    "fix": a.get("fix"), "read_at": read_at, "summary": " · ".join(bits), "waiting": False,
+                    "provider": a.get("provider") or "anthropic", "note": a.get("note"), "steps": a.get("steps")})
     return out
 
 
@@ -910,13 +962,15 @@ def account_needs(view: list[dict], sw: dict | None = None) -> list[dict]:
                                   "Meanwhile its agents fall back to another account or model, or stop"],
                         "who": "operators"})
             continue
+        if not a["windows"]:
+            continue
         worst = max(a["windows"], key=lambda w: (w["full"], w["used"]))
         past = worst["full"] or a["over"]
         short = (f"{a['name']} is past its {worst['name']} limit" + (" (extra usage)" if a["over"] else "")
                  if past else f"{a['name']} at {worst['used']}% of its {worst['name']} limit")
         out.append({"group": "fix", "tone": "bad" if past else "warn", "short": short, "title": short,
                     "text": f"{a['summary']} · {worst['name']} resets {worst['resets']} · used by {users}",
-                    "steps": [("Its agents' calls are charged as extra usage until it resets" if a["over"] else
+                    "steps": a.get("steps") or [("Its agents' calls are charged as extra usage until it resets" if a["over"] else
                                "At 100% its agents' calls are refused, or charged as extra usage if the account "
                                "allows it, until the window resets"),
                               "To spread the load, move agents to another account (for the OpenClaw bots: "

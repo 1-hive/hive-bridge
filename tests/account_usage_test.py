@@ -46,7 +46,10 @@ def view_and_needs():
         {**reading("hitch", 0.5, 0.5), "error": "the probe took over 120 s"}], NOW)}
     assert v["hive"]["level"] == "bad" and v["hive"]["over"] and v["hive"]["windows"][0] == {
         "key": "five_hour", "name": "5-hour", "used": 100, "resets_at": NOW + 3600,
-        "resets": time.strftime("%H:%M UTC", time.gmtime(NOW + 3600)) + " (in 1h 00m)", "full": True}, v["hive"]
+        "resets": time.strftime("%H:%M UTC", time.gmtime(NOW + 3600)) + " (in 1h 00m)",
+        "resets_short": time.strftime("%H:%M", time.gmtime(NOW + 3600)) + " (in 1h 00m)", "full": True}, v["hive"]
+    assert v["hive"]["windows"][1]["resets"] == time.strftime("%a %d %b %H:%M UTC", time.gmtime(NOW + 4 * 86400)), \
+        "more than a day away: the day and date"
     assert v["hive"]["summary"] == "5-hour 100% · weekly 72% · on extra usage", v["hive"]["summary"]
     assert v["andy"]["level"] == "ok" and v["andy"]["summary"] == "5-hour 4% · weekly 11%"
     assert v["warm"]["level"] == "warn"
@@ -235,6 +238,43 @@ def three_switched():
           "and the operators hear once when it is set up")
 
 
+def gpt_logins():
+    """The Codex reviewers' ChatGPT logins, from their beacons (hive-runtime v0.5.91 "usage"): one account for
+    reviewers on the same login's account, its windows and resets, out of usage as bad with the reviewers' own steps."""
+    def b(used5, usedw, reached=None, err=None, plan="team", week=NOW + 5 * 86400, at=NOW - 30):
+        u = {"read_at": at, "error": err} if err else {
+            "read_at": at, "plan": plan, "reached": reached, "spend_control": False,
+            "credits": {"has": False, "unlimited": False, "balance": None},
+            "windows": [{"mins": 300, "used": used5, "resets_at": NOW + 7200},
+                        {"mins": 10080, "used": usedw, "resets_at": week}]}
+        return {"body": {"kind": "reviewer", "usage": u}, "received": NOW}
+    bs = {"reviewer.astra": b(5, 40, at=NOW - 300), "reviewer.sol": b(6, 41, week=NOW + 5 * 86400 + 1),
+          "reviewer.claude": {"body": {"kind": "reviewer"}, "received": NOW}}
+    accs = fb.beacon_accounts(bs, NOW)
+    assert len(accs) == 1 and accs[0]["name"] == "GPT (Astra, Sol)" and accs[0]["provider"] == "openai", accs
+    v = fb.account_view(accs, NOW)[0]
+    assert v["summary"] == "5-hour 6% · weekly 41%" and v["level"] == "ok", v   # the newest reading (Sol's)
+    assert v["windows"][1]["resets_short"] == time.strftime("%a %d %b %H:%M", time.gmtime(NOW + 5 * 86400 + 1)), v
+    # out of its weekly window: bad, with a note and the reviewers' steps (not a Claude token's)
+    bs["reviewer.sol"] = b(6, 100, reached="secondary")
+    bs["reviewer.astra"] = b(6, 100, reached="secondary")
+    v = fb.account_view(fb.beacon_accounts(bs, NOW), NOW)[0]
+    assert v["level"] == "bad" and v["note"] == "no credits" and "no credits" in v["summary"], v
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=fb.beacon_accounts(bs, NOW), switch={})
+    n = fb.needs(f, [], [], [])
+    assert len(n) == 1 and n[0]["short"] == "GPT (Astra, Sol) is past its weekly limit" \
+        and "reviewer.claude" in n[0]["steps"][0], n
+    # a login the probe can't read is that reviewer's own account, shown as refused
+    bs["reviewer.sol"] = b(0, 0, err="codex account authentication required to read rate limits")
+    names = sorted(a["name"] for a in fb.beacon_accounts(bs, NOW))
+    assert names == ["GPT (Astra)", "GPT (Sol)"], names
+    sol = next(a for a in fb.account_view(fb.beacon_accounts(bs, NOW), NOW) if a["name"] == "GPT (Sol)")
+    assert sol["error"] and sol["level"] == "bad", sol
+    print("PASSED: the Codex reviewers' ChatGPT logins from their beacons: one account per login account, resets "
+          "with dates, out of usage as bad with the reviewers' own steps, an unreadable login as refused")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
@@ -242,3 +282,4 @@ if __name__ == "__main__":
     switched()
     paused_floor()
     three_switched()
+    gpt_logins()

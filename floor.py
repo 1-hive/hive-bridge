@@ -417,10 +417,11 @@ def account_watch() -> None:
     while True:
         try:
             before = dict(told)
-            u, now = model_usage(), time.time()
-            sv = fb.switch_view(u.get("switch") or {}, u.get("accounts") or [], now)
-            for m in watch_switch(sv, now, told) + watch_accounts(fb.account_view(u.get("accounts") or [], now), now,
-                                                                   told, sv):
+            with LOCK:
+                beacons = dict(BEACONS)
+            u, now = usage_facts(beacons), time.time()
+            sv = fb.switch_view(u["switch"], u["accounts"], now)
+            for m in watch_switch(sv, now, told) + watch_accounts(fb.account_view(u["accounts"], now), now, told, sv):
                 say(m, everyone=m.startswith(EVERYONE))
                 print(f"floor usage alert: {m[:100]}", flush=True)
             if told != before:
@@ -669,9 +670,11 @@ def model_accounts() -> list[dict]:
     return model_usage().get("accounts") or []
 
 
-def usage_facts() -> dict:
+def usage_facts(beacons: dict | None = None) -> dict:
+    """The Claude accounts (claude-usage.py) and the Codex reviewers' ChatGPT logins (their beacons)."""
     u = model_usage()
-    return {"accounts": u.get("accounts") or [], "switch": u.get("switch") or {}}
+    return {"accounts": (u.get("accounts") or []) + fb.beacon_accounts(beacons or {}, time.time()),
+            "switch": u.get("switch") or {}}
 
 
 def facts() -> fb.Facts:
@@ -682,7 +685,7 @@ def facts() -> fb.Facts:
         up = list(FLOOR_UP)
     return fb.Facts(state=st, events=evs, beacons=beacons, samples=samples, dialogue=dialogue(), groups=GROUPS,
                     conf=CONF, floor_up=up, cos=cos_turns(), merged=merged_map(st, evs), merge_into=dict(MERGE_INTO),
-                    requests=open_requests(), started=STARTED, questions=question_texts(st), **usage_facts())
+                    requests=open_requests(), started=STARTED, questions=question_texts(st), **usage_facts(beacons))
 
 
 def open_requests() -> list[dict]:

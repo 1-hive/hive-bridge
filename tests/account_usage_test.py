@@ -275,6 +275,23 @@ def gpt_logins():
           "with dates, out of usage as bad with the reviewers' own steps, an unreadable login as refused")
 
 
+def idle_full_after():
+    """claude-usage.py "rank": "soonest_reset": a full account can come after the one in use (the hive's at 95%
+    weekly, behind Andy's personal one): it rests (no Fix item, no alert, 💤), and nothing says the hive is away."""
+    accs = [reading("andy-personal-claude", 0.03, 0.49), reading("hive", 0.0, 0.95), reading("andy", 0.14, 0.40)]
+    sw = {"on": "andy-personal-claude", "primary": "andy-personal-claude", "order": ["andy-personal-claude", "hive", "andy"],
+          "full": ["hive"], "rank": "soonest_reset", "at": 95, "since": NOW - 600, "reason": "x", "until": None,
+          "applied": True}
+    sv = fb.switch_view(sw, accs, NOW)
+    assert not sv["away"] and sv["idle"] == ["hive"] and sv["resting"] == [], sv
+    f = fb.Facts(state={"tasks": {}, "actors": {}}, events=[], beacons={}, samples={}, dialogue=[], groups={}, conf={},
+                 floor_up=[], now=NOW, accounts=accs, switch=sw)
+    assert fb.needs(f, [], [], []) == [], "a full account nothing runs on isn't a Fix item"
+    assert "💤<b>Hive" in fb.status(f, [], [])["text"], fb.status(f, [], [])["text"]
+    assert floor.watch_accounts(fb.account_view(accs, NOW), NOW, {}, sv) == [], "and the operators hear nothing"
+    print("PASSED: a full account after the one in use rests: no Fix item, no alert, 💤")
+
+
 if __name__ == "__main__":
     view_and_needs()
     status_line()
@@ -283,3 +300,4 @@ if __name__ == "__main__":
     paused_floor()
     three_switched()
     gpt_logins()
+    idle_full_after()

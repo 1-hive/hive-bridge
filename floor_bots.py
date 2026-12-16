@@ -914,6 +914,9 @@ def switch_view(sw: dict, raw: list[dict], now: float) -> dict | None:
     out = {"on": sw["on"], "on_name": names.get(sw["on"], sw["on"]), "primary": sw.get("primary"),
            "primary_name": names.get(sw.get("primary"), sw.get("primary")), "away": away, "resting": resting,
            "back_to": " or ".join(names.get(x, x) for x in resting) or names.get(sw.get("primary"), sw.get("primary")),
+           # full accounts after the one in use (claude-usage.py's "full"): every fallback leaves them out, so nothing
+           # runs on them; with "rank": "soonest_reset" a full account can come after the one in use
+           "idle": [x for x in sw.get("full") or [] if x in order and x != sw["on"] and x not in resting],
            "since": sw.get("since"),
            "reason": sw.get("reason"), "until": sw.get("until"), "applied": sw.get("applied", True),
            "detail": sw.get("detail") or "", "back_under": sw.get("back_under") or (sw.get("at") or 95) - 5}
@@ -951,7 +954,8 @@ def account_needs(view: list[dict], sw: dict | None = None) -> list[dict]:
     for a in view:
         if a["level"] == "ok":
             continue
-        if sw and (sw["paused"] or (sw["away"] and a["id"] in sw["resting"])) and not a["error"]:
+        if sw and (sw["paused"] or (sw["away"] and a["id"] in sw["resting"]) or a["id"] in sw["idle"]) \
+                and not a["error"]:
             continue   # the hive moved off it, or is paused: its limit isn't something to fix
         users = ", ".join(a["used_by"]) or "its agents"
         if a["error"]:
@@ -1007,7 +1011,7 @@ def status(f: Facts, roster: list[dict], needs_: list[dict]) -> dict:
     if accs:   # how much of each model account's limits is used
         mark = {"bad": "🔴", "warn": "🟡"}
         sv = switch_view(f.switch, f.accounts, f.now)
-        lines.append("🔋 " + " │ ".join(f"{'⏳' if a.get('waiting') else mark.get(a['level'], '') if not (sv and sv['away'] and not sv['paused'] and a['id'] in sv['resting']) else '💤'}"
+        lines.append("🔋 " + " │ ".join(f"{'⏳' if a.get('waiting') else mark.get(a['level'], '') if not (sv and not sv['paused'] and (sv['away'] and a['id'] in sv['resting'] or a['id'] in sv['idle'])) else '💤'}"
                                          f"<b>{e(a['name'])}</b> {e(a['summary'])}"
                                          + (" ◀ in use" if sv and sv["away"] and not sv["paused"] and a["id"] == sv["on"] else "")
                                          for a in accs))

@@ -1126,11 +1126,60 @@ def tokens_text(n: int) -> str:
 
 
 def spend_text(c: dict | None) -> str:
-    """"1.2M tokens, $3.40" for a cost {tokens, usd_micros}; "" when it has neither (no cost reported: not "0")."""
+    """"1.2M tokens, $3.40" for a cost {tokens, usd_micros}, then " (API: 0.1M tokens, $0.20)" for its part billed
+    per token through an API key (record A9; summed as api_tokens, api_usd_micros); "" when it has neither (no cost
+    reported: not "0")."""
     c = c if isinstance(c, dict) else {}
     tokens, usd = num(c.get("tokens")), num(c.get("usd_micros"))
-    return ", ".join(x for x in (f"{tokens_text(tokens)} tokens" if tokens else "",
-                                 f"${usd / 1e6:,.2f}" if usd else "") if x)
+    out = ", ".join(x for x in (f"{tokens_text(tokens)} tokens" if tokens else "",
+                                f"${usd / 1e6:,.2f}" if usd else "") if x)
+    at, au = num(c.get("api_tokens")), num(c.get("api_usd_micros"))
+    if out and at:
+        out += f" (API: {tokens_text(at)} tokens" + (f", ${au / 1e6:,.2f}" if au else "") + ")"
+    return out
+
+
+def event_cost(e: dict) -> dict | None:
+    d = e.get("data")
+    c = ((d.get("ext") or {}).get("cost")) if isinstance(d, dict) and isinstance(d.get("ext"), dict) else None
+    return c if isinstance(c, dict) else None
+
+
+def api_spend(events: list[dict]) -> dict:
+    """What these events' costs say about API keys (record A9): {tokens, api_tokens, api_usd_micros, unpriced (API
+    tokens without a price), unknown (tokens from reports that can't say how they were billed)}."""
+    out = {"tokens": 0, "api_tokens": 0, "api_usd_micros": 0, "unpriced": 0, "unknown": 0}
+    for e in events:
+        c = event_cost(e) if e.get("type") in COST_EVENTS else None
+        if not c:
+            continue
+        out["tokens"] += num(c.get("tokens"))
+        api = c.get("api")
+        if not isinstance(api, dict):
+            out["unknown"] += num(c.get("tokens"))
+            continue
+        out["api_tokens"] += num(api.get("tokens"))
+        if num(api.get("usd_micros")):
+            out["api_usd_micros"] += num(api.get("usd_micros"))
+        else:
+            out["unpriced"] += num(api.get("tokens"))
+    return out
+
+
+def api_spend_text(a: dict) -> str:
+    """The digest's line on API spend: what was paid per token through API keys, as against everything reported."""
+    if not a["tokens"]:
+        return ""
+    if a["api_tokens"]:
+        paid = f"{tokens_text(a['api_tokens'])} tokens" + (f", ${a['api_usd_micros'] / 1e6:,.2f}" if a["api_usd_micros"] else "")
+        if a["unpriced"]:
+            paid += f" ({tokens_text(a['unpriced'])} of them with no price set)"
+    else:
+        paid = "none"
+    line = f"\n🔑 Paid per token (API keys) since the last digest: {paid}, of {tokens_text(a['tokens'])} tokens reported"
+    if a["unknown"]:
+        line += f"; {tokens_text(a['unknown'])} from reports that can't say how they were billed"
+    return line + ". The rest ran on subscriptions."
 
 
 def spent_by_goal(events: list[dict], tasks: dict) -> dict:
@@ -1140,13 +1189,16 @@ def spent_by_goal(events: list[dict], tasks: dict) -> dict:
     for e in events:
         if e.get("type") not in COST_EVENTS:
             continue
-        cost = (((e.get("data") or {}).get("ext") or {}).get("cost")) if isinstance(e.get("data"), dict) else None
+        cost = event_cost(e)
         goal = (tasks.get(e.get("task") or "") or {}).get("goal") or e.get("goal")
         if not isinstance(cost, dict) or not goal:
             continue
-        g = out.setdefault(goal, {"tokens": 0, "usd_micros": 0})
-        for k in g:
+        g = out.setdefault(goal, {"tokens": 0, "usd_micros": 0, "api_tokens": 0, "api_usd_micros": 0})
+        for k in ("tokens", "usd_micros"):
             g[k] += num(cost.get(k))
+        api = cost.get("api") if isinstance(cost.get("api"), dict) else {}
+        g["api_tokens"] += num(api.get("tokens"))
+        g["api_usd_micros"] += num(api.get("usd_micros"))
     return out
 
 
@@ -1225,6 +1277,9 @@ def digest_text(st: dict) -> tuple[str, int] | None:
         lines.append(line)
     if not shown:
         lines.append("\nNo goals in progress, and none changed.")
+    api = api_spend_text(api_spend(events))
+    if api:
+        lines.append(api)
     swept = sweeps_since(st.get("digest_at", 0))
     if swept:
         lines.append(f"\nDisk: freed {swept[1] / 1e9:.1f} GB from {swept[0]} task folders.")

@@ -14,6 +14,7 @@ Related: [hive-record](https://github.com/1-hive/hive-record) (R1 + R2), [hive-r
 
 ## Taps only where they decide something
 
+- **API spend in the digest (v0.5.64, record A9):** a line "🔑 Paid per token (API keys) since the last digest": the tokens and dollars of costs billed through an API key (a cost's `api` part, from hive-runtime v0.5.95), against all tokens reported, with the API tokens that have no price and the tokens from reports that can't say how they were billed. Everything else ran on subscriptions, whose dollars are list prices. A goal's spend shows its API part. Test: `tests/api_spend_test.py`.
 - **A goal you asked for starts on its own.** The bridge logs what operators write to the chief of staff
   (`.telegram/operator-words.jsonl`; hive-runtime's `op chat` adds the host session's). A proposed goal whose
   `hive-request` block quotes those words (3+ words, in order, from the last 14 days) and that asks for no host inputs is
